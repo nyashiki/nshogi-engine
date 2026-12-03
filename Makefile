@@ -97,6 +97,7 @@ TEST_SOURCES :=                   \
 	src/test/test_node.cc         \
 	src/test/test_tree.cc         \
 	src/test/test_searchworker.cc \
+	src/test/test_selfplay_selection.cc \
 	src/test/test_worker.cc       \
 	src/test/test_manager.cc
 
@@ -214,9 +215,9 @@ $(SELFPLAY_TARGET): $(OBJECTS) $(SELFPLAY_OBJECTS) $(CUDA_OBJECTS) src/selfplay/
 	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
 	$(CXX) -o $@ src/selfplay/main.cc $(OBJECTS) $(SELFPLAY_OBJECTS) $(CUDA_OBJECTS) $(OPTIM) $(ARCH_FLAGS) $(CXX_FLAGS) $(INCLUDES) -fPIC $(INCLUDES) $(LINK_DIRS) $(LINKS)
 
-$(TEST_TARGET): $(OBJECTS) $(CUDA_OBJECTS) $(TEST_OBJECTS)
+$(TEST_TARGET): $(OBJECTS) $(SELFPLAY_OBJECTS) $(CUDA_OBJECTS) $(TEST_OBJECTS)
 	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
-	$(CXX) -o $@ $(OBJECTS) $(CUDA_OBJECTS) $(TEST_OBJECTS) $(OPTIM) $(ARCH_FLAGS) $(CXX_FLAGS) $(INCLUDES) -fPIC $(LINK_DIRS) $(LINKS) $(TEST_LINKS)
+	$(CXX) -o $@ $(OBJECTS) $(SELFPLAY_OBJECTS) $(CUDA_OBJECTS) $(TEST_OBJECTS) $(OPTIM) $(ARCH_FLAGS) $(CXX_FLAGS) $(INCLUDES) -fPIC $(LINK_DIRS) $(LINKS) $(TEST_LINKS)
 
 $(BENCH_TARGET): $(OBJECTS) $(CUDA_OBJECTS) $(BENCH_OBJECTS)
 	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
@@ -227,9 +228,9 @@ $(TARGET): $(OBJECTS) src/main.cc
 	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
 	$(CXX) -o $@ src/main.cc $(OBJECTS) $(OPTIM) $(ARCH_FLAGS) $(CXX_FLAGS) -fPIC $(INCLUDES) $(LINK_DIRS) $(LINKS)
 
-$(TEST_TARGET): $(OBJECTS) $(TEST_OBJECTS)
+$(TEST_TARGET): $(OBJECTS) $(SELFPLAY_OBJECTS) $(TEST_OBJECTS)
 	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
-	$(CXX) -o $@ $(OBJECTS) $(TEST_OBJECTS) $(OPTIM) $(ARCH_FLAGS) $(CXX_FLAGS) -fPIC $(LINK_DIRS) $(LINKS) $(TEST_LINKS)
+	$(CXX) -o $@ $(OBJECTS) $(SELFPLAY_OBJECTS) $(TEST_OBJECTS) $(OPTIM) $(ARCH_FLAGS) $(CXX_FLAGS) -fPIC $(LINK_DIRS) $(LINKS) $(TEST_LINKS)
 
 $(SELFPLAY_TARGET): $(OBJECTS) $(SELFPLAY_OBJECTS) src/selfplay/main.cc
 	@[ -d $(dir $@) ] || mkdir -p $(dir $@)
@@ -257,6 +258,14 @@ test: $(TEST_TARGET)
 .PHONY: runtest
 runtest: test
 	./$(TEST_TARGET)
+
+ifneq ($(filter random zero,$(EXECUTOR)),)
+.PHONY: test-selfplay-cache
+test-selfplay-cache: selfplay
+	sh src/test/test_selfplay_cache.sh "$(SELFPLAY_TARGET)"
+
+runtest: test-selfplay-cache
+endif
 
 .PHONY: bench
 bench: $(BENCH_TARGET)

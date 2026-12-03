@@ -14,6 +14,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <tuple>
 
 #include <nshogi/core/movegenerator.h>
 #include <nshogi/core/statebuilder.h>
@@ -24,6 +25,19 @@
 namespace nshogi {
 namespace engine {
 namespace selfplay {
+
+namespace {
+
+constexpr int LeafMateDepth = 3;
+
+bool isTerminalRepetition(const core::State& State) {
+    const auto Status = State.getRepetitionStatus(true);
+    return Status == core::RepetitionStatus::Repetition ||
+           Status == core::RepetitionStatus::WinRepetition ||
+           Status == core::RepetitionStatus::LossRepetition;
+}
+
+} // namespace
 
 Worker::Worker(FrameQueue* FQ, FrameQueue* EFQ, FrameQueue* SFQ,
                allocator::Allocator* NodeAllocator,
@@ -271,14 +285,10 @@ SelfplayPhase Worker::checkTerminal(Frame* F) const {
         return SelfplayPhase::Backpropagation;
     }
 
-    if (TabooPositions != nullptr) {
-        for (const auto& TabooPosition : *TabooPositions) {
-            if (F->getState()->getPosition().equals(TabooPosition, true)) {
-                assert(F->getNodeToEvaluate() != F->getSearchTree()->getRoot());
-                F->setEvaluation<true>(nullptr, 0.0f, 0.0f);
-                return SelfplayPhase::Backpropagation;
-            }
-        }
+    if (isTaboo(*F->getState())) {
+        assert(F->getNodeToEvaluate() != F->getSearchTree()->getRoot());
+        F->setEvaluation<true>(nullptr, 0.0f, 0.0f);
+        return SelfplayPhase::Backpropagation;
     }
 
     const auto RS = F->getState()->getRepetitionStatus(true);
@@ -353,7 +363,7 @@ SelfplayPhase Worker::checkTerminal(Frame* F) const {
             F->setEvaluation<true>(nullptr, 0.0f, 0.0f);
             assert(F->getNodeToEvaluate() != F->getSearchTree()->getRoot());
             return SelfplayPhase::Backpropagation;
-        } else if (!solver::dfs::solve(F->getState(), 3).isNone()) {
+        } else if (!solver::dfs::solve(F->getState(), LeafMateDepth).isNone()) {
             F->setEvaluation<true>(nullptr, 1.0f, 0.0f);
             assert(F->getNodeToEvaluate() != F->getSearchTree()->getRoot());
             return SelfplayPhase::Backpropagation;
@@ -497,13 +507,9 @@ SelfplayPhase Worker::judge(Frame* F) const {
         return SelfplayPhase::Save;
     }
 
-    if (TabooPositions != nullptr) {
-        for (const auto& TabooPosition : *TabooPositions) {
-            if (F->getState()->getPosition().equals(TabooPosition, true)) {
-                F->setWinner(~F->getState()->getSideToMove());
-                return SelfplayPhase::Save;
-            }
-        }
+    if (isTaboo(*F->getState())) {
+        F->setWinner(~F->getState()->getSideToMove());
+        return SelfplayPhase::Save;
     }
 
     if (core::MoveGenerator::generateLegalMoves(*F->getState()).size() == 0) {
@@ -551,72 +557,40 @@ SelfplayPhase Worker::transition(Frame* F) const {
     // always been evaluated once by the time the search finishes.
     F->pushVValue(F->getSearchTree()->getRoot()->getWinRatePredicted());
 
-    if (!F->isGumbel()) { // AlphaZero style.
-        // Choose a next move proportionally to visit counts.
-        // Currently disabled because self-play games start
-        // from various initial positions.
-        if (false) {
-            std::vector<double> VisitCounts;
-            VisitCounts.reserve(
-                F->getSearchTree()->getRoot()->getNumChildren());
-            for (std::size_t I = 0;
-                 I < F->getSearchTree()->getRoot()->getNumChildren(); ++I) {
-                mcts::Edge* Edge = &F->getSearchTree()->getRoot()->getEdge()[I];
-                mcts::Node* Child = Edge->getTarget();
-
-                if (Child == nullptr) {
-                    VisitCounts.push_back(0.0);
-                } else {
-                    VisitCounts.push_back(
-                        (double)Child->getVisitsAndVirtualLoss());
-                }
+    if (!F->isGumbel()) {
+        mcts::Node* Root = F->getSearchTree()->getRoot();
+        auto& State = *F->getState();
+        const auto& Config = *F->getStateConfig();
+        // The leaf search looks one evasion ahead plus LeafMateDepth plies.
+        const int Remaining = std::min(1 + LeafMateDepth,
+                                       Config.MaxPly - State.getPly() - 1);
+        mcts::Edge* Best = nullptr;
+        std::tuple<bool, int, uint64_t, float> BestRank{};
+        for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
+            auto* Edge = &Root->getEdge()[I];
+            const auto* Child = Edge->getTarget();
+            const uint64_t Visits = Child ? Child->getVisitsAndVirtualLoss() : 0;
+            int WinPlies = 0;
+            // A network estimate can also give Q=1. Only verify children the
+            // search actually stopped expanding as a loss for the opponent.
+            if (Visits > 0 && Child->getNumChildren() == 0 &&
+                Child->getWinRatePredicted() == 0.0f &&
+                Child->getDrawRatePredicted() == 0.0f) {
+                State.doMove(State.getMove32FromMove16(Edge->getMove()));
+                WinPlies = provenLossPlies(State, Config, Remaining);
+                State.undoMove();
             }
-
-            std::discrete_distribution<std::size_t> Distribution(
-                VisitCounts.begin(), VisitCounts.end());
-            const std::size_t SelectedIndex = Distribution(MT);
-
-            mcts::Edge* SelectedEdge =
-                &F->getSearchTree()->getRoot()->getEdge()[SelectedIndex];
-            F->pushQValue(computeQOfSelectedEdge(F, SelectedEdge));
-            F->getState()->doMove(
-                F->getState()->getMove32FromMove16(SelectedEdge->getMove()));
-        } else {
-            // Choose the most visited move.
-            uint64_t MaxVisits = 0;
-            mcts::Edge* MaxEdge = nullptr;
-            for (std::size_t I = 0;
-                 I < F->getSearchTree()->getRoot()->getNumChildren(); ++I) {
-                mcts::Edge* Edge = &F->getSearchTree()->getRoot()->getEdge()[I];
-                mcts::Node* Child = Edge->getTarget();
-
-                if (Child == nullptr) {
-                    if (MaxEdge == nullptr) {
-                        MaxEdge = Edge;
-                    } else if (MaxEdge->getTarget() == nullptr &&
-                               Edge->getProbability() >
-                                   MaxEdge->getProbability()) {
-                        MaxEdge = Edge;
-                    }
-                    continue;
-                }
-
-                if (Child->getVisitsAndVirtualLoss() > MaxVisits) {
-                    MaxVisits = Child->getVisitsAndVirtualLoss();
-                    MaxEdge = Edge;
-                } else if (Child->getVisitsAndVirtualLoss() == MaxVisits) {
-                    if (Edge->getProbability() > MaxEdge->getProbability()) {
-                        MaxEdge = Edge;
-                    }
-                }
+            // Prefer the shortest verified win, then visits and policy.
+            const auto Rank = std::tuple{WinPlies > 0, -WinPlies, Visits,
+                                         Edge->getProbability()};
+            if (Best == nullptr || Rank > BestRank) {
+                BestRank = Rank;
+                Best = Edge;
             }
-
-            assert(MaxEdge != nullptr ||
-                   F->getSearchTree()->getRoot()->getNumChildren() == 1);
-            F->pushQValue(computeQOfSelectedEdge(F, MaxEdge));
-            F->getState()->doMove(
-                F->getState()->getMove32FromMove16(MaxEdge->getMove()));
         }
+        assert(Best != nullptr);
+        F->pushQValue(computeQOfSelectedEdge(F, Best));
+        State.doMove(State.getMove32FromMove16(Best->getMove()));
         return SelfplayPhase::Judging;
     }
 
@@ -793,7 +767,8 @@ bool Worker::isCheckmated(Frame* F, const core::MoveList& Moves) const {
 
     for (core::Move32 Move : Moves) {
         F->getState()->doMove(Move);
-        const auto CheckmateMove = solver::dfs::solve(F->getState(), 3);
+        const auto CheckmateMove =
+            solver::dfs::solve(F->getState(), LeafMateDepth);
         F->getState()->undoMove();
 
         if (CheckmateMove.isNone()) {
@@ -802,6 +777,55 @@ bool Worker::isCheckmated(Frame* F, const core::MoveList& Moves) const {
     }
 
     return true;
+}
+
+bool Worker::isTaboo(const core::State& State) const {
+    return TabooPositions != nullptr &&
+           std::any_of(TabooPositions->begin(), TabooPositions->end(),
+                       [&](const core::Position& P) {
+                           return State.getPosition().equals(P, true);
+                       });
+}
+
+// The defender is to move. Count the attacker's last move in the proven
+// length (1 for an immediate win). Zero means the line is unproved.
+int Worker::provenLossPlies(core::State& State, const core::StateConfig& Config,
+                            int Remaining) const {
+    if (Remaining < 0 || isTerminalRepetition(State) ||
+        (Config.Rule == core::EndingRule::ER_Declare27 && State.canDeclare())) {
+        return 0;
+    }
+
+    const auto Replies = core::MoveGenerator::generateLegalMoves<false>(State);
+    if (Replies.size() == 0) {
+        return (State.isInCheck() && State.isLastMoveDroppingAPawn()) ? 0 : 1;
+    }
+    if (isTaboo(State)) {
+        return 1;
+    }
+    if (!State.isInCheck() || Remaining < 2) {
+        return 0;
+    }
+
+    int Longest = 0;
+    for (core::Move32 Reply : Replies) {
+        State.doMove(Reply);
+        int Plies = 0;
+        if (!isTaboo(State) && !isTerminalRepetition(State)) {
+            const auto Check = solver::dfs::solve(&State, Remaining - 1);
+            if (!Check.isNone() && State.isLegal(Check)) {
+                State.doMove(Check);
+                Plies = provenLossPlies(State, Config, Remaining - 2);
+                State.undoMove();
+            }
+        }
+        State.undoMove();
+        if (Plies == 0) {
+            return 0;
+        }
+        Longest = std::max(Longest, 2 + Plies);
+    }
+    return Longest;
 }
 
 void Worker::sampleTopMMoves(Frame* F) const {
