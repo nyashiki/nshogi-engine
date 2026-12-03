@@ -38,7 +38,7 @@ int main(int Argc, char* Argv[]) {
                      "The number of evaluation workers per gpu.");
     Parser.addOption("memory-size", "1024", "Memory size (MB).");
     Parser.addOption("evaluation-cache-memory-size", "1024",
-                     "Evaluation cache memory size (MB).");
+                     "Evaluation cache size in MB (0 disables caching).");
     Parser.addOption("num-selfplay-games", "500000",
                      "The number of selfplay games.");
     Parser.addOption('o', "out", "out.bin", "The output teacher file.");
@@ -111,7 +111,10 @@ int main(int Argc, char* Argv[]) {
     const std::size_t EVALCACHE_MEMORY_MB = (std::size_t)std::stoull(
         Parser.getOption("evaluation-cache-memory-size"));
 
-    auto EvalCache = std::make_unique<mcts::EvalCache>(EVALCACHE_MEMORY_MB);
+    std::unique_ptr<mcts::EvalCache> EvalCache;
+    if (EVALCACHE_MEMORY_MB > 0) {
+        EvalCache = std::make_unique<mcts::EvalCache>(EVALCACHE_MEMORY_MB);
+    }
 
     // Prepare empty frames.
     const bool IsGumbel = Parser.isSpecified("gumbel");

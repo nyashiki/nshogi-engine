@@ -99,7 +99,7 @@ struct Frame {
     std::unique_ptr<mcts::Tree> SearchTree;
     mcts::Node* NodeToEvaluate;
     std::unique_ptr<float[]> LegalPolicyLogits;
-    mcts::EvalCache* EvalCache;
+    mcts::EvalCache* EvalCache = nullptr;
 
     // Gumbel.
     uint64_t NumPlayouts; // n in the paper.
