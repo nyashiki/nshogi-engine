@@ -240,16 +240,6 @@ SelfplayPhase Worker::prepareRoot(Frame* F) const {
         F->pushDidFullSearch(true);
     }
 
-    if (F->isGumbel()) {
-        const uint64_t InitialSequentialHalvingPlayouts = (uint64_t)(std::floor(
-            (double)F->getNumPlayouts() /
-            (std::log2(F->getNumSamplingMoves()) * F->getNumSamplingMoves())));
-
-        F->setSequentialHalvingPlayouts(
-            std::max((uint64_t)1, InitialSequentialHalvingPlayouts));
-        F->setSequentialHalvingCount(1);
-    }
-
     return SelfplayPhase::LeafSelection;
 }
 
@@ -439,8 +429,8 @@ SelfplayPhase Worker::backpropagate(Frame* F) const {
 }
 
 SelfplayPhase Worker::sequentialHalving(Frame* F) const {
+    auto* Root = F->getSearchTree()->getRoot();
     if (!F->isGumbel()) {
-        const auto* Root = F->getSearchTree()->getRoot();
         if (Root->getNumChildren() == 1 ||
             Root->getVisitsAndVirtualLoss() >= F->getNumPlayouts()) {
             return SelfplayPhase::Transition;
@@ -450,56 +440,44 @@ SelfplayPhase Worker::sequentialHalving(Frame* F) const {
         return SelfplayPhase::LeafSelection;
     }
 
-    // If the node is root node, extract top m moves sorted by
-    // gumbel noise and policy.
-    if (F->getNodeToEvaluate() == F->getSearchTree()->getRoot()) {
-        assert(F->getSearchTree()->getRoot()->getVisitsAndVirtualLoss() == 1);
-        if (sampleTopMMoves(F) == 0 ||
-            F->getSearchTree()->getRoot()->getNumChildren() == 1) {
+    // The root evaluation does not consume a child playout.
+    const uint64_t ChildVisits = Root->getVisitsAndVirtualLoss() - 1;
+    std::size_t NumActive;
+    if (F->getNodeToEvaluate() == Root) {
+        assert(ChildVisits == 0);
+        NumActive = sampleTopMMoves(F);
+        F->setSequentialHalvingPlayouts(0);
+        F->setSequentialHalvingCount(0);
+        if (NumActive == 0 || Root->getNumChildren() == 1 ||
+            F->getNumPlayouts() == 0) {
             return SelfplayPhase::Transition;
         }
     } else {
-        assert(F->getSearchTree()->getRoot()->getNumChildren() ==
-               F->getIsTarget().size());
-        uint64_t MinN = std::numeric_limits<uint64_t>::max();
-        for (std::size_t I = 0; I < F->getIsTarget().size(); ++I) {
-            if (!F->getIsTarget().at(I)) {
-                continue;
-            }
-
-            mcts::Edge* Edge = &F->getSearchTree()->getRoot()->getEdge()[I];
-            mcts::Node* Child = Edge->getTarget();
-
-            if (Child == nullptr) {
-                MinN = 0;
-                break;
-            }
-
-            MinN = std::min(MinN, Child->getVisitsAndVirtualLoss());
+        if (ChildVisits >= F->getNumPlayouts()) {
+            return SelfplayPhase::Transition;
         }
 
-        if (MinN >= F->getSequentialHalvingPlayouts()) {
-            // The number of simulation exceeds the requirement, stop searching
-            // at this node and proceed to a next state.
-            if (F->getSearchTree()->getRoot()->getVisitsAndVirtualLoss() >=
-                F->getNumPlayouts() + 1) {
-                // Adding 1 because it consumes one simulation to evaluate
-                // the root node itself.
-                return SelfplayPhase::Transition;
+        const auto& IsTarget = F->getIsTarget();
+        const uint64_t Quota = F->getSequentialHalvingPlayouts();
+        assert(Root->getNumChildren() == IsTarget.size());
+        for (std::size_t I = 0; I < IsTarget.size(); ++I) {
+            if (!IsTarget[I]) {
+                continue;
             }
+            const auto* Child = Root->getEdge()[I].getTarget();
+            if (Child == nullptr || Child->getVisitsAndVirtualLoss() < Quota) {
+                return SelfplayPhase::LeafSelection;
+            }
+        }
 
-            const uint16_t NumValidChilds = executeSequentialHalving(F);
-            if (NumValidChilds == 1) {
-                return SelfplayPhase::Transition;
-            }
-            const bool ExtraVisitsLeft =
-                updateSequentialHalvingSchedule(F, NumValidChilds);
-            if (!ExtraVisitsLeft) {
-                return SelfplayPhase::Transition;
-            }
+        NumActive = executeSequentialHalving(F);
+        if (NumActive == 1) {
+            return SelfplayPhase::Transition;
         }
     }
 
+    updateSequentialHalvingSchedule(F, NumActive,
+                                    F->getNumPlayouts() - ChildVisits);
     return SelfplayPhase::LeafSelection;
 }
 
@@ -608,15 +586,17 @@ SelfplayPhase Worker::transition(Frame* F) const {
             auto* Edge = &Root->getEdge()[I];
             auto* Child = Edge->getTarget();
             if (Child == nullptr) {
-                // A single generated edge goes straight to play.
-                assert(Root->getNumChildren() == 1);
+                // A forced move or a zero-budget policy choice has no child.
+                assert(Root->getNumChildren() == 1 || F->getNumPlayouts() == 0);
                 Selected = Edge;
                 break;
             }
+            // At least one finalist reached the round's quota. Use that
+            // common maximum even if the last visit split the finalists.
             const double Score =
                 F->getNoise().at(I) + Edge->getProbability() +
                 transformQ(computeWinRateOfChild(F, State.getSideToMove(), Child),
-                           Child->getVisitsAndVirtualLoss());
+                           F->getSequentialHalvingPlayouts());
             if (Selected == nullptr || Score > ScoreMax) {
                 ScoreMax = Score;
                 Selected = Edge;
@@ -845,8 +825,11 @@ std::size_t Worker::sampleTopMMoves(Frame* F) const {
         }
     }
 
-    const auto NumTargets =
-        std::min<std::size_t>(F->getNumSamplingMoves(), NumEligible);
+    // Visit each sampled move at least once. With no child playouts, play
+    // the eligible move with the highest perturbed policy.
+    const auto NumTargets = std::min<uint64_t>(
+        {NumEligible, F->getNumSamplingMoves(),
+         std::max<uint64_t>(1, F->getNumPlayouts())});
     if (NumTargets < NumEligible) {
         std::partial_sort(ScoreWithIndex, ScoreWithIndex + NumTargets,
                           ScoreWithIndex + NumEligible,
@@ -911,41 +894,26 @@ uint16_t Worker::executeSequentialHalving(Frame* F) const {
     return (uint16_t)NumSort;
 }
 
-bool Worker::updateSequentialHalvingSchedule(Frame* F,
-                                             uint16_t NumValidChilds) const {
-    assert(NumValidChilds >= 2);
-
-    const uint16_t MD =
-        std::max((uint16_t)1, (uint16_t)(F->getNumSamplingMoves() >>
-                                         F->getSequentialHalvingCount()));
-    const double D = std::log2((double)F->getNumSamplingMoves()) * (double)MD;
-    const uint64_t ExtraVisits =
-        (uint64_t)(std::floor((double)F->getNumPlayouts() / D));
-
-    if (ExtraVisits == 0) {
-        return false;
-    }
-
-    if (NumValidChilds <= 2) {
-        assert(NumValidChilds == 2);
-
-        // Use all left simulation budgets to identify the best move.
-        assert(F->getSearchTree()->getRoot()->getVisitsAndVirtualLoss() > 0);
-        assert(F->getNumPlayouts() + 1 >
-               F->getSearchTree()->getRoot()->getVisitsAndVirtualLoss());
-        const uint64_t LeftPlayouts =
-            F->getNumPlayouts() + 1 -
-            F->getSearchTree()->getRoot()->getVisitsAndVirtualLoss();
-        F->setSequentialHalvingPlayouts(F->getSequentialHalvingPlayouts() +
-                                        (LeftPlayouts + 1) / 2);
-        F->setSequentialHalvingCount(F->getSequentialHalvingCount() + 1);
+void Worker::updateSequentialHalvingSchedule(Frame* F, std::size_t NumActive,
+                                             uint64_t Remaining) const {
+    assert(NumActive > 0 && Remaining > 0);
+    uint64_t ExtraVisits = Remaining / NumActive;
+    if (NumActive == 2) {
+        // Split the entire remaining budget between the finalists.
+        ExtraVisits += Remaining % 2;
     } else {
-        F->setSequentialHalvingPlayouts(F->getSequentialHalvingPlayouts() +
-                                        ExtraVisits);
-        F->setSequentialHalvingCount(F->getSequentialHalvingCount() + 1);
+        const auto RoundSize = std::max(
+            1, F->getNumSamplingMoves() >> F->getSequentialHalvingCount());
+        const double Denominator =
+            std::log2(F->getNumSamplingMoves()) * RoundSize;
+        const auto Scheduled = static_cast<uint64_t>(
+            static_cast<double>(F->getNumPlayouts()) / Denominator);
+        ExtraVisits = std::min(ExtraVisits, Scheduled);
     }
-
-    return true;
+    // A short round still gets visits up to the remaining budget.
+    F->setSequentialHalvingPlayouts(F->getSequentialHalvingPlayouts() +
+                                    std::max<uint64_t>(1, ExtraVisits));
+    F->setSequentialHalvingCount(F->getSequentialHalvingCount() + 1);
 }
 
 } // namespace selfplay

@@ -69,7 +69,8 @@ class Worker : public worker::Worker {
                         int Remaining) const;
     std::size_t sampleTopMMoves(Frame*) const;
     uint16_t executeSequentialHalving(Frame*) const;
-    bool updateSequentialHalvingSchedule(Frame*, uint16_t NumValidChilds) const;
+    void updateSequentialHalvingSchedule(Frame*, std::size_t NumActive,
+                                         uint64_t Remaining) const;
 
     FrameQueue* FQueue;
     FrameQueue* EvaluationQueue;
