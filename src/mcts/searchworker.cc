@@ -214,6 +214,27 @@ void SearchWorker::immediateUpdate(Node* LeafNode) {
     LeafNode->updateAncestors(WinRate, DrawRate);
 }
 
+void SearchWorker::searchForMate(Node* N) {
+    const auto StartTime = std::chrono::steady_clock::now();
+    const auto CheckmateSequence = DfPnSolver.solveWithPV(
+        State.get(), 1000,
+        static_cast<uint64_t>(std::min(64, Config.MaxPly - State->getPly())));
+    const auto EndTime = std::chrono::steady_clock::now();
+    const auto Elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        EndTime - StartTime);
+    PStat->incrementNumSolverWorked();
+    PStat->updateSolverElapsed(static_cast<uint64_t>(Elapsed.count()));
+
+    if (CheckmateSequence.empty()) {
+        N->setSolverResult(core::Move16::MoveInvalid());
+    } else {
+        // A reader can stop the search as soon as it sees the solved distance.
+        N->setSolverResult(core::Move16(CheckmateSequence.front()));
+        N->setPlyToTerminalSolved(
+            static_cast<int16_t>(CheckmateSequence.size()));
+    }
+}
+
 Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
                                       uint64_t MyVirtualLoss,
                                       bool regardNotVisitedWin) {
@@ -222,27 +243,8 @@ Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
     const uint64_t CurrentVisits =
         CurrentVisitsAndVirtualLoss & Node::VisitMask;
 
-    // Checkmate search.
-    if (MyCheckmateSearchEnabled) {
-        if (N->getSolverResult().isNone()) {
-            const auto StartTime = std::chrono::steady_clock::now();
-            const auto CheckmateSequence = DfPnSolver.solveWithPV(
-                State.get(), 1000,
-                (uint64_t)std::min(64, Config.MaxPly - State->getPly()));
-            const auto EndTime = std::chrono::steady_clock::now();
-            const uint64_t Elapsed =
-                (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(
-                    EndTime - StartTime)
-                    .count();
-            PStat->incrementNumSolverWorked();
-            PStat->updateSolverElapsed(Elapsed);
-            if (!CheckmateSequence.empty()) {
-                N->setSolverResult(core::Move16(CheckmateSequence[0]));
-                N->setPlyToTerminalSolved((int16_t)CheckmateSequence.size());
-            } else {
-                N->setSolverResult(core::Move16::MoveInvalid());
-            }
-        }
+    if (MyCheckmateSearchEnabled && N->tryStartMateSearch()) {
+        searchForMate(N);
     }
 
     if (CurrentVisits == 1) {
@@ -573,30 +575,8 @@ bool SearchWorker::doTask() {
         const bool Succeeded = EQueue->add(*State, Config, LeafNode);
 
         if (Succeeded) {
-            // Checkmate search.
-            if (MyCheckmateSearchEnabled) {
-                if (LeafNode->getSolverResult().isNone()) {
-                    const auto StartTime = std::chrono::steady_clock::now();
-                    const auto CheckmateSequence = DfPnSolver.solveWithPV(
-                        State.get(), 1000,
-                        (uint64_t)std::min(64,
-                                           Config.MaxPly - State->getPly()));
-                    const auto EndTime = std::chrono::steady_clock::now();
-                    const uint64_t Elapsed =
-                        (uint64_t)std::chrono::duration_cast<
-                            std::chrono::milliseconds>(EndTime - StartTime)
-                            .count();
-                    PStat->incrementNumSolverWorked();
-                    PStat->updateSolverElapsed(Elapsed);
-                    if (!CheckmateSequence.empty()) {
-                        LeafNode->setSolverResult(
-                            core::Move16(CheckmateSequence[0]));
-                        LeafNode->setPlyToTerminalSolved(
-                            (int16_t)CheckmateSequence.size());
-                    } else {
-                        LeafNode->setSolverResult(core::Move16::MoveInvalid());
-                    }
-                }
+            if (MyCheckmateSearchEnabled && LeafNode->tryStartMateSearch()) {
+                searchForMate(LeafNode);
             }
         } else {
             // Our MCTS implementation marks a node as "in expansion" for speed:

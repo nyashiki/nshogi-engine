@@ -54,7 +54,7 @@ struct Node {
         , PlyToTerminalSolved(0)
         , WinRatePredicted(0)
         , DrawRatePredicted(0)
-        , SolverMove(0)
+        , SolverMove(core::Move16::MoveNone().value())
         , Repetition(core::RepetitionStatus::NoRepetition) {
     }
 
@@ -363,13 +363,25 @@ struct Node {
         return mostPromisingEdgeV1();
     }
 
+    bool tryStartMateSearch() {
+        uint16_t Expected = core::Move16::MoveNone().value();
+        // Revisited nodes usually have an owner or a result already. Keep
+        // that path read-only to avoid contending for the cache line.
+        return SolverMove.load(std::memory_order_relaxed) == Expected &&
+               SolverMove.compare_exchange_strong(
+                   Expected, core::Move16::MoveNull().value(),
+                   std::memory_order_relaxed);
+    }
+
     void setSolverResult(core::Move16 Move) {
+        assert(!Move.isNull());
         SolverMove.store(Move.value(), std::memory_order_release);
     }
 
     core::Move16 getSolverResult() const {
-        return core::Move16::fromValue(
+        const auto Move = core::Move16::fromValue(
             SolverMove.load(std::memory_order_acquire));
+        return Move.isNull() ? core::Move16::MoveNone() : Move;
     }
 
     void releaseEdges(allocator::Allocator* Allocator) {
@@ -403,7 +415,8 @@ struct Node {
     float WinRatePredicted;
     float DrawRatePredicted;
 
-    // Solver's result.
+    // MoveNone is unsearched, MoveNull is claimed, and MoveInvalid means
+    // the bounded search finished without a proof. A mating move is final.
     std::atomic<uint16_t> SolverMove;
 
     core::RepetitionStatus Repetition;

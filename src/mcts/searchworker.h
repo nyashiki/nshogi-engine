@@ -70,6 +70,8 @@ class SearchWorker : public worker::Worker {
 
     Node* collectOneLeaf();
     int16_t expandLeaf(Node*);
+    // The caller owns the node's mate-search reservation.
+    void searchForMate(Node*);
 
     void evaluateByRule(Node*);
 

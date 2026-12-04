@@ -15,6 +15,7 @@
 #include <nshogi/core/statebuilder.h>
 
 #include <atomic>
+#include <barrier>
 #include <thread>
 #include <vector>
 
@@ -182,6 +183,32 @@ TEST(NodePublication, ConcurrentBackupsPreserveCountsAndScores) {
     EXPECT_EQ(Root.getDrawRateAccumulated(), 0.5 * Visits);
     EXPECT_EQ(sizeof(mcts::Node), 64U);
     EXPECT_EQ(sizeof(mcts::Edge), 16U);
+}
+
+TEST(NodeMateSearch, OnlyOneWorkerClaimsTheNode) {
+    mcts::Node N(nullptr);
+    constexpr int NumThreads = 8;
+    std::barrier Start(NumThreads);
+    std::atomic<int> Claims{0};
+    std::vector<std::thread> Threads;
+    for (int I = 0; I < NumThreads; ++I) {
+        Threads.emplace_back([&] {
+            Start.arrive_and_wait();
+            if (N.tryStartMateSearch()) {
+                ++Claims;
+            }
+        });
+    }
+    for (auto& Thread : Threads) {
+        Thread.join();
+    }
+    EXPECT_EQ(Claims.load(), 1);
+    EXPECT_TRUE(N.getSolverResult().isNone());
+    EXPECT_EQ(N.getPlyToTerminalSolved(), 0);
+
+    N.setSolverResult(core::Move16::MoveInvalid());
+    EXPECT_TRUE(N.getSolverResult().isInvalid());
+    EXPECT_FALSE(N.tryStartMateSearch());
 }
 
 } // namespace

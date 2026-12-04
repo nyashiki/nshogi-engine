@@ -50,8 +50,11 @@ class FailOnceAllocator : public allocator::DefaultAllocator {
 
 class SelectionProbe : public mcts::SearchWorker {
  public:
-    SelectionProbe(allocator::Allocator* Allocator, mcts::Statistics* Stat)
-        : SearchWorker(false, Allocator, Allocator, nullptr, nullptr, Stat) {
+    SelectionProbe(allocator::Allocator* Allocator, mcts::Statistics* Stat,
+                   bool CheckmateSearchEnabled = false,
+                   mcts::EvaluationQueue* Queue = nullptr)
+        : SearchWorker(CheckmateSearchEnabled, Allocator, Allocator, Queue,
+                       nullptr, Stat) {
     }
 
     using SearchWorker::collectOneLeaf;
@@ -598,5 +601,81 @@ TEST_F(UCBSelection, EveryExpansionPatternMatchesFullScan) {
         }
     }
 }
+
+class WorkerMateSearch : public UCBSelection {
+ protected:
+    mcts::EvaluationQueue Queue{1};
+    SelectionProbe Solver{&Allocator, &Stat, true, &Queue};
+
+    void SetUp() override {
+        Queue.open();
+    }
+
+    void feedQueuedNode(mcts::Node* N) {
+        const auto Nodes = std::get<1>(Queue.get(1));
+        ASSERT_EQ(Nodes.size(), 1U);
+        ASSERT_EQ(Nodes.front(), N);
+        ASSERT_GT(N->getNumChildren(), 0);
+        const std::vector<float> Policy(N->getNumChildren(),
+                                        1.0f / N->getNumChildren());
+        N->setEvaluation(Policy.data(), 0.5f, 0.0f);
+        N->sort();
+        N->updateAncestors(0.5f, 0.0f);
+    }
+};
+
+TEST_F(WorkerMateSearch, PendingRootAllowsSearchOfAnotherNode) {
+    auto* Root = Tree.updateRoot(Initial, false);
+    Solver.updateRoot(Initial, Config, Root);
+    // Pause the owner before it publishes a result. The other worker will
+    // see the reservation first on enqueue, then on descent from the root.
+    ASSERT_TRUE(Root->tryStartMateSearch());
+    Solver.doTask();
+    ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Root));
+    EXPECT_EQ(Stat.numSolverWorked(), 0U);
+
+    Solver.doTask();
+    auto* Child = Root->getEdge()[0].getTarget();
+    ASSERT_NE(Child, nullptr);
+    ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Child));
+    EXPECT_EQ(Stat.numSolverWorked(), 1U);
+    EXPECT_TRUE(Child->getSolverResult().isInvalid());
+    EXPECT_FALSE(Child->tryStartMateSearch());
+    EXPECT_TRUE(Root->getSolverResult().isNone());
+    EXPECT_EQ(Root->getPlyToTerminalSolved(), 0);
+}
+
+class MateSearchEntry : public WorkerMateSearch,
+                        public testing::WithParamInterface<bool> {};
+
+TEST_P(MateSearchEntry, PublishesMatingMoveAndDistanceOnce) {
+    const auto State = io::sfen::StateBuilder::newState(
+        "4k4/9/9/3N5/5R3/9/9/9/K8 b Gr2b3g4s3n4l18p 1");
+    auto* Root = Tree.updateRoot(State, false);
+    SelectionProbe NonSolver(&Allocator, &Stat, false, &Queue);
+    NonSolver.updateRoot(State, Config, Root);
+    Solver.updateRoot(State, Config, Root);
+
+    const bool SolveOnEnqueue = GetParam();
+    (SolveOnEnqueue ? Solver : NonSolver).doTask();
+    EXPECT_EQ(Stat.numSolverWorked(), SolveOnEnqueue ? 1U : 0U);
+    ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Root));
+    ASSERT_NE(Solver.select(Root), nullptr);
+
+    EXPECT_EQ(Stat.numSolverWorked(), 1U);
+    const core::Move16 Mate(
+        io::sfen::sfenToMove32(State.getPosition(), "G*5b"));
+    EXPECT_EQ(Root->getSolverResult(), Mate);
+    EXPECT_EQ(Root->getPlyToTerminalSolved(), 1);
+    const auto* Best = Root->mostPromisingEdge();
+    ASSERT_NE(Best, nullptr);
+    EXPECT_EQ(Best->getMove(), Mate);
+    EXPECT_FALSE(Root->tryStartMateSearch());
+}
+
+INSTANTIATE_TEST_SUITE_P(FirstSolver, MateSearchEntry, testing::Bool(),
+                         [](const testing::TestParamInfo<bool>& Info) {
+                             return Info.param ? "OnEnqueue" : "OnRevisit";
+                         });
 
 } // namespace
