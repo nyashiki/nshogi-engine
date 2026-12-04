@@ -37,6 +37,33 @@ bool isTerminalRepetition(const core::State& State) {
            Status == core::RepetitionStatus::LossRepetition;
 }
 
+bool isPawnDropMate(core::State& State, core::Move16 Move) {
+    if (!Move.drop()) {
+        return false;
+    }
+    const auto Drop = State.getMove32FromMove16(Move);
+    if (Drop.pieceType() != core::PTK_Pawn) {
+        return false;
+    }
+    const auto Side = State.getSideToMove();
+    const auto Forward = Side == core::Black ? core::North : core::South;
+    const auto Attacked = Move.to() + Forward;
+    if (Attacked != State.getKingSquare(~Side)) {
+        return false;
+    }
+    State.doMove(Drop);
+    // An adjacent pawn check can only be evaded by a king move or a capture.
+    const bool Mate =
+        State.isInCheck() &&
+        core::MoveGenerator::generateLegalMoves<false>(State).size() == 0;
+    State.undoMove();
+    return Mate;
+}
+
+bool lastMoveWasCheckingPawnDrop(const core::State& State) {
+    return State.isLastMoveDroppingAPawn() && State.isInCheck();
+}
+
 } // namespace
 
 Worker::Worker(FrameQueue* FQ, FrameQueue* EFQ, FrameQueue* SFQ,
@@ -333,20 +360,10 @@ SelfplayPhase Worker::checkTerminal(Frame* F) const {
     const auto LegalMoves =
         nshogi::core::MoveGenerator::generateLegalMoves(*F->getState());
 
-    // Checkmate.
     if (LegalMoves.size() == 0) {
-        if (F->getState()->getPly(false) > 0) {
-            // Check if the last move is a checkmate by dropping a pawn.
-            const auto LastMove = F->getState()->getLastMove();
-            if (LastMove.drop() && LastMove.pieceType() == core::PTK_Pawn) {
-                assert(F->getNodeToEvaluate() != F->getSearchTree()->getRoot());
-                F->setEvaluation<true>(nullptr, 1.0f, 0.0f);
-                return SelfplayPhase::Backpropagation;
-            }
-        }
-
         assert(F->getNodeToEvaluate() != F->getSearchTree()->getRoot());
-        F->setEvaluation<true>(nullptr, 0.0f, 0.0f);
+        const bool PawnDropMate = lastMoveWasCheckingPawnDrop(*F->getState());
+        F->setEvaluation<true>(nullptr, PawnDropMate ? 1.0f : 0.0f, 0.0f);
         return SelfplayPhase::Backpropagation;
     }
 
@@ -422,15 +439,10 @@ SelfplayPhase Worker::backpropagate(Frame* F) const {
 }
 
 SelfplayPhase Worker::sequentialHalving(Frame* F) const {
-    // Since we have identified the number of legal moves at the root is one,
-    // we don't need to search further more and go to the transition phase.
-    if (F->getSearchTree()->getRoot()->getNumChildren() == 1) {
-        return SelfplayPhase::Transition;
-    }
-
     if (!F->isGumbel()) {
-        if (F->getSearchTree()->getRoot()->getVisitsAndVirtualLoss() >=
-            F->getNumPlayouts()) {
+        const auto* Root = F->getSearchTree()->getRoot();
+        if (Root->getNumChildren() == 1 ||
+            Root->getVisitsAndVirtualLoss() >= F->getNumPlayouts()) {
             return SelfplayPhase::Transition;
         }
 
@@ -442,7 +454,10 @@ SelfplayPhase Worker::sequentialHalving(Frame* F) const {
     // gumbel noise and policy.
     if (F->getNodeToEvaluate() == F->getSearchTree()->getRoot()) {
         assert(F->getSearchTree()->getRoot()->getVisitsAndVirtualLoss() == 1);
-        sampleTopMMoves(F);
+        if (sampleTopMMoves(F) == 0 ||
+            F->getSearchTree()->getRoot()->getNumChildren() == 1) {
+            return SelfplayPhase::Transition;
+        }
     } else {
         assert(F->getSearchTree()->getRoot()->getNumChildren() ==
                F->getIsTarget().size());
@@ -474,7 +489,9 @@ SelfplayPhase Worker::sequentialHalving(Frame* F) const {
             }
 
             const uint16_t NumValidChilds = executeSequentialHalving(F);
-            assert(NumValidChilds >= 2);
+            if (NumValidChilds == 1) {
+                return SelfplayPhase::Transition;
+            }
             const bool ExtraVisitsLeft =
                 updateSequentialHalvingSchedule(F, NumValidChilds);
             if (!ExtraVisitsLeft) {
@@ -513,16 +530,9 @@ SelfplayPhase Worker::judge(Frame* F) const {
     }
 
     if (core::MoveGenerator::generateLegalMoves(*F->getState()).size() == 0) {
-        if (F->getState()->getPly(false) > 0) {
-            // Check if the last move is a checkmate by dropping a pawn.
-            const auto LastMove = F->getState()->getLastMove();
-            if (LastMove.drop() && LastMove.pieceType() == core::PTK_Pawn) {
-                F->setWinner(F->getState()->getSideToMove());
-                return SelfplayPhase::Save;
-            }
-        }
-
-        F->setWinner(~F->getState()->getSideToMove());
+        const auto& State = *F->getState();
+        const auto Side = State.getSideToMove();
+        F->setWinner(lastMoveWasCheckingPawnDrop(State) ? Side : ~Side);
         return SelfplayPhase::Save;
     }
 
@@ -553,21 +563,21 @@ SelfplayPhase Worker::transition(Frame* F) const {
         F->getState()->undoMove();
     }
 
-    // The raw value-head output of the root position. The root has
-    // always been evaluated once by the time the search finishes.
-    F->pushVValue(F->getSearchTree()->getRoot()->getWinRatePredicted());
+    auto* Root = F->getSearchTree()->getRoot();
+    auto& State = *F->getState();
+    mcts::Edge* Selected = nullptr;
 
     if (!F->isGumbel()) {
-        mcts::Node* Root = F->getSearchTree()->getRoot();
-        auto& State = *F->getState();
         const auto& Config = *F->getStateConfig();
         // The leaf search looks one evasion ahead plus LeafMateDepth plies.
         const int Remaining = std::min(1 + LeafMateDepth,
                                        Config.MaxPly - State.getPly() - 1);
-        mcts::Edge* Best = nullptr;
         std::tuple<bool, int, uint64_t, float> BestRank{};
         for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
             auto* Edge = &Root->getEdge()[I];
+            if (isPawnDropMate(State, Edge->getMove())) {
+                continue;
+            }
             const auto* Child = Edge->getTarget();
             const uint64_t Visits = Child ? Child->getVisitsAndVirtualLoss() : 0;
             int WinPlies = 0;
@@ -583,56 +593,47 @@ SelfplayPhase Worker::transition(Frame* F) const {
             // Prefer the shortest verified win, then visits and policy.
             const auto Rank = std::tuple{WinPlies > 0, -WinPlies, Visits,
                                          Edge->getProbability()};
-            if (Best == nullptr || Rank > BestRank) {
+            if (Selected == nullptr || Rank > BestRank) {
                 BestRank = Rank;
-                Best = Edge;
+                Selected = Edge;
             }
         }
-        assert(Best != nullptr);
-        F->pushQValue(computeQOfSelectedEdge(F, Best));
-        State.doMove(State.getMove32FromMove16(Best->getMove()));
-        return SelfplayPhase::Judging;
-    }
-
-    if (F->getSearchTree()->getRoot()->getNumChildren() == 1) {
-        mcts::Edge* Edge = &F->getSearchTree()->getRoot()->getEdge()[0];
-        F->pushQValue(computeQOfSelectedEdge(F, Edge));
-        F->getState()->doMove(
-            F->getState()->getMove32FromMove16(Edge->getMove()));
-        return SelfplayPhase::Judging;
-    }
-
-    double ScoreMax = std::numeric_limits<double>::lowest();
-    mcts::Edge* ScoreMaxEdge = nullptr;
-
-    assert(F->getIsTarget().size() > 0);
-    for (std::size_t I = 0; I < F->getIsTarget().size(); ++I) {
-        if (!F->getIsTarget().at(I)) {
-            continue;
-        }
-
-        mcts::Edge* Edge = &F->getSearchTree()->getRoot()->getEdge()[I];
-        mcts::Node* Child = Edge->getTarget();
-        assert(Child != nullptr);
-
-        const double Score =
-            F->getNoise().at(I) + Edge->getProbability() +
-            transformQ(
-                computeWinRateOfChild(F, F->getState()->getSideToMove(), Child),
-                Child->getVisitsAndVirtualLoss());
-        // Note: (any) Child->Visits == \max_{Child} Child->Visits
-        // holds becasue the children of the root node are visited equally.
-
-        if (Score > ScoreMax) {
-            ScoreMax = Score;
-            ScoreMaxEdge = Edge;
+    } else {
+        double ScoreMax = std::numeric_limits<double>::lowest();
+        assert(F->getIsTarget().size() == Root->getNumChildren());
+        for (std::size_t I = 0; I < F->getIsTarget().size(); ++I) {
+            if (!F->getIsTarget().at(I)) {
+                continue;
+            }
+            auto* Edge = &Root->getEdge()[I];
+            auto* Child = Edge->getTarget();
+            if (Child == nullptr) {
+                // A single generated edge goes straight to play.
+                assert(Root->getNumChildren() == 1);
+                Selected = Edge;
+                break;
+            }
+            const double Score =
+                F->getNoise().at(I) + Edge->getProbability() +
+                transformQ(computeWinRateOfChild(F, State.getSideToMove(), Child),
+                           Child->getVisitsAndVirtualLoss());
+            if (Selected == nullptr || Score > ScoreMax) {
+                ScoreMax = Score;
+                Selected = Edge;
+            }
         }
     }
 
-    assert(ScoreMaxEdge != nullptr);
-    F->pushQValue(computeQOfSelectedEdge(F, ScoreMaxEdge));
-    F->getState()->doMove(
-        F->getState()->getMove32FromMove16(ScoreMaxEdge->getMove()));
+    if (Selected == nullptr) {
+        // The only generated move was an illegal pawn drop. There is no
+        // move or corresponding teacher to append for this turn.
+        F->popDidFullSearch();
+        F->setWinner(~State.getSideToMove());
+        return SelfplayPhase::Save;
+    }
+    F->pushVValue(Root->getWinRatePredicted());
+    F->pushQValue(computeQOfSelectedEdge(F, Selected));
+    State.doMove(State.getMove32FromMove16(Selected->getMove()));
     return SelfplayPhase::Judging;
 }
 
@@ -798,7 +799,7 @@ int Worker::provenLossPlies(core::State& State, const core::StateConfig& Config,
 
     const auto Replies = core::MoveGenerator::generateLegalMoves<false>(State);
     if (Replies.size() == 0) {
-        return (State.isInCheck() && State.isLastMoveDroppingAPawn()) ? 0 : 1;
+        return lastMoveWasCheckingPawnDrop(State) ? 0 : 1;
     }
     if (isTaboo(State)) {
         return 1;
@@ -828,41 +829,35 @@ int Worker::provenLossPlies(core::State& State, const core::StateConfig& Config,
     return Longest;
 }
 
-void Worker::sampleTopMMoves(Frame* F) const {
+std::size_t Worker::sampleTopMMoves(Frame* F) const {
     assert(F->isGumbel());
 
-    F->getIsTarget().clear();
-    F->getIsTarget().resize(F->getSearchTree()->getRoot()->getNumChildren());
-
-    // If the number of sampling moves is larger than or equal to
-    // the number of the legal moves at the root node, we don't
-    // need to sample the moves.
-    if (F->getNumSamplingMoves() >= F->getIsTarget().size()) {
-        std::fill(F->getIsTarget().begin(), F->getIsTarget().end(), true);
-        return;
-    }
-
+    auto* Root = F->getSearchTree()->getRoot();
+    auto& IsTarget = F->getIsTarget();
+    IsTarget.assign(Root->getNumChildren(), false);
     std::pair<double, std::size_t> ScoreWithIndex[600];
-    for (std::size_t I = 0; I < F->getIsTarget().size(); ++I) {
-        mcts::Edge* Edge = &F->getSearchTree()->getRoot()->getEdge()[I];
-
-        ScoreWithIndex[I].first = F->getNoise().at(I) + Edge->getProbability();
-        ScoreWithIndex[I].second = I;
+    std::size_t NumEligible = 0;
+    for (std::size_t I = 0; I < IsTarget.size(); ++I) {
+        const auto& Edge = Root->getEdge()[I];
+        if (!isPawnDropMate(*F->getState(), Edge.getMove())) {
+            ScoreWithIndex[NumEligible++] =
+                {F->getNoise().at(I) + Edge.getProbability(), I};
+        }
     }
 
-    // Set top m moves to explore by gumbel noise and policy.
-    const std::size_t NumSort = (std::size_t)F->getNumSamplingMoves();
-
-    std::partial_sort(ScoreWithIndex, ScoreWithIndex + (long)NumSort,
-                      ScoreWithIndex + (long)F->getIsTarget().size(),
-                      [](const std::pair<double, std::size_t>& Elem1,
-                         const std::pair<double, std::size_t>& Elem2) {
-                          return Elem1.first > Elem2.first;
-                      });
-    std::fill(F->getIsTarget().begin(), F->getIsTarget().end(), false);
-    for (std::size_t I = 0; I < NumSort; ++I) {
-        F->getIsTarget().at(ScoreWithIndex[I].second) = true;
+    const auto NumTargets =
+        std::min<std::size_t>(F->getNumSamplingMoves(), NumEligible);
+    if (NumTargets < NumEligible) {
+        std::partial_sort(ScoreWithIndex, ScoreWithIndex + NumTargets,
+                          ScoreWithIndex + NumEligible,
+                          [](const auto& A, const auto& B) {
+                              return A.first > B.first;
+                          });
     }
+    for (std::size_t I = 0; I < NumTargets; ++I) {
+        IsTarget[ScoreWithIndex[I].second] = true;
+    }
+    return NumTargets;
 }
 
 uint16_t Worker::executeSequentialHalving(Frame* F) const {
@@ -872,9 +867,9 @@ uint16_t Worker::executeSequentialHalving(Frame* F) const {
     assert(F->getState()->getPly() >= F->getRootPly());
 
     std::pair<double, std::size_t> ScoreWithIndex[600];
+    std::size_t NumActive = 0;
     for (std::size_t I = 0; I < F->getIsTarget().size(); ++I) {
         if (!F->getIsTarget().at(I)) {
-            ScoreWithIndex[I].first = std::numeric_limits<double>::lowest();
             continue;
         }
 
@@ -882,26 +877,28 @@ uint16_t Worker::executeSequentialHalving(Frame* F) const {
         mcts::Node* Child = Edge->getTarget();
 
         assert(Child != nullptr);
-        ScoreWithIndex[I].first =
+        ScoreWithIndex[NumActive].first =
             F->getNoise().at(I) + Edge->getProbability() +
             transformQ(
                 computeWinRateOfChild(F, F->getState()->getSideToMove(), Child),
                 Child->getVisitsAndVirtualLoss());
         // Note: (any) Child->Visits == \max_{Child} Child->Visits
         // holds becasue the children of the root node are visited equally.
-        ScoreWithIndex[I].second = I;
+        ScoreWithIndex[NumActive++].second = I;
     }
 
+    assert(NumActive > 0);
     std::size_t NumSort = std::min((std::size_t)F->getNumSamplingMoves(),
                                    F->getIsTarget().size());
     assert(NumSort > 1);
     assert(F->getSequentialHalvingCount() > 0);
     NumSort = std::max((uint64_t)2, (uint64_t)((NumSort + 1) >>
                                                F->getSequentialHalvingCount()));
+    NumSort = std::min(NumSort, NumActive);
 
     // Gather top moves along policy + gumbel noise.
-    std::partial_sort(ScoreWithIndex, ScoreWithIndex + (long)NumSort,
-                      ScoreWithIndex + (long)F->getIsTarget().size(),
+    std::partial_sort(ScoreWithIndex, ScoreWithIndex + NumSort,
+                      ScoreWithIndex + NumActive,
                       [](const std::pair<double, std::size_t>& Elem1,
                          const std::pair<double, std::size_t>& Elem2) {
                           return Elem1.first > Elem2.first;

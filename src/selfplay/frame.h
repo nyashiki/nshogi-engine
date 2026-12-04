@@ -68,6 +68,7 @@ struct Frame {
 
     void clearDidFullSearch();
     void pushDidFullSearch(bool);
+    void popDidFullSearch();
     const std::vector<bool>& getDidFullSearch() const;
 
     void clearQValues();

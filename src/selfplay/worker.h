@@ -67,7 +67,7 @@ class Worker : public worker::Worker {
     bool isTaboo(const core::State& State) const;
     int provenLossPlies(core::State& State, const core::StateConfig& Config,
                         int Remaining) const;
-    void sampleTopMMoves(Frame*) const;
+    std::size_t sampleTopMMoves(Frame*) const;
     uint16_t executeSequentialHalving(Frame*) const;
     bool updateSequentialHalvingSchedule(Frame*, uint16_t NumValidChilds) const;
 

@@ -514,19 +514,15 @@ bool SearchWorker::doTask() {
     }
 
     const int16_t NumMoves = expandLeaf(LeafNode);
-    // Check checkmate.
     if (NumMoves == 0) {
         PStat->incrementNumCheckmate();
 
-        if (State->getPly(false) > 0) {
-            const auto LastMove = State->getLastMove();
-            if (LastMove.drop() && LastMove.pieceType() == core::PTK_Pawn) {
-                immediateUpdateByWin(LeafNode);
-                return false;
-            }
+        // A pawn drop that leaves no replies is a foul only if it gave check.
+        if (State->isLastMoveDroppingAPawn() && State->isInCheck()) {
+            immediateUpdateByWin(LeafNode);
+        } else {
+            immediateUpdateByLoss(LeafNode);
         }
-
-        immediateUpdateByLoss(LeafNode);
         return false;
     }
 

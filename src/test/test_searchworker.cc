@@ -15,6 +15,7 @@
 #include <gtest/gtest.h>
 #include <nshogi/core/movegenerator.h>
 #include <nshogi/core/statebuilder.h>
+#include <nshogi/io/sfen.h>
 
 #include <algorithm>
 #include <array>
@@ -55,6 +56,7 @@ class SelectionProbe : public mcts::SearchWorker {
 
     using SearchWorker::collectOneLeaf;
     using SearchWorker::computeUCBMaxEdge;
+    using SearchWorker::doTask;
 
     const core::State& state() const {
         return *State;
@@ -109,6 +111,33 @@ class UCBSelection : public testing::Test {
 
 class PausedUCBSelection : public UCBSelection,
                            public testing::WithParamInterface<bool> {};
+
+TEST_F(UCBSelection, SideWithoutMovesWinsOnlyAfterCheckingPawnDrop) {
+    const std::pair<const char*, bool> Cases[] = {
+        // A quiet pawn drop leaves the defender with no moves.
+        {"8k/6K2/9/9/9/9/9/9/9 b P 319 moves P*1c", false},
+        // The same terminal position loaded without history.
+        {"8k/6K2/8P/9/9/9/9/9/9 w - 320", false},
+        // The checking pawn was dropped while blocking a rook check.
+        {"4kr3/1sK2rg2/3S2B2/4+b4/9/9/9/9/9 b P3g2s4n4l17p 2 moves P*5b", true},
+        // An on-board pawn can legally give mate.
+        {"9/7B1/9/6K1k/9/7GP/9/9/9 b - 1 moves 1f1e", false},
+    };
+    for (const auto& [Sfen, SideToMoveWins] : Cases) {
+        SCOPED_TRACE(Sfen);
+        auto State = io::sfen::StateBuilder::newState(Sfen);
+        ASSERT_EQ(core::MoveGenerator::generateLegalMoves<false>(State).size(),
+                  0u);
+        auto* Root = Tree.updateRoot(State, false);
+        Config.MaxPly = State.getPly();
+        Worker.updateRoot(State, Config, Root);
+        Worker.doTask();
+        EXPECT_EQ(Root->getPlyToTerminalSolved(), SideToMoveWins ? 1 : -1);
+        EXPECT_FLOAT_EQ(Root->getWinRatePredicted(),
+                        SideToMoveWins ? 1.0f : 0.0f);
+        EXPECT_FLOAT_EQ(Root->getDrawRatePredicted(), 0.0f);
+    }
+}
 
 TEST_F(UCBSelection, DescentAcquiresConcurrentRootEvaluation) {
     auto* Root = Tree.updateRoot(Initial, false);

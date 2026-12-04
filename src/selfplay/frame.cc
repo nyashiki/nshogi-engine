@@ -202,6 +202,10 @@ void Frame::pushDidFullSearch(bool V) {
     DidFullSearch.emplace_back(V);
 }
 
+void Frame::popDidFullSearch() {
+    DidFullSearch.pop_back();
+}
+
 const std::vector<bool>& Frame::getDidFullSearch() const {
     return DidFullSearch;
 }
