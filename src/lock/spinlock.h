@@ -45,6 +45,10 @@ class SpinLock {
         return !Flag.test_and_set(std::memory_order_acquire);
     }
 
+    bool isLocked() const noexcept {
+        return Flag.test(std::memory_order_acquire);
+    }
+
     void unlock() {
         Flag.clear(std::memory_order_release);
     }

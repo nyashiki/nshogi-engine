@@ -14,6 +14,7 @@
 #include <cmath>
 #include <limits>
 #include <thread>
+#include <utility>
 
 #include <nshogi/core/movegenerator.h>
 
@@ -44,7 +45,8 @@ SearchWorker::SearchWorker(bool CheckmateSearchEnabled,
     , ECache(EC)
     , DfPnSolver(CheckmateSearchEnabled ? 64 : 0)
     , PStat(Stat)
-    , ConsecutiveNullLeaves(0) {
+    , ConsecutiveNullLeaves(0)
+    , LastBlockedEdge(nullptr) {
 
     spawnThread();
 }
@@ -62,10 +64,12 @@ void SearchWorker::updateRoot(const core::State& S,
 
     RootPly = State->getPly();
     ConsecutiveNullLeaves = 0;
+    LastBlockedEdge = nullptr;
 }
 
 Node* SearchWorker::collectOneLeaf() {
     Node* CurrentNode = RootNode;
+    const Edge* RetryEdge = std::exchange(LastBlockedEdge, nullptr);
 
     while (true) {
         const uint64_t VisitsAndVirtualLossOld =
@@ -114,10 +118,8 @@ Node* SearchWorker::collectOneLeaf() {
             break;
         }
 
-        const uint64_t MyVirtualLoss =
-            VisitsAndVirtualLossOld >> Node::VirtualLossShift;
-        Edge* E =
-            computeUCBMaxEdge(CurrentNode, NumChildren, MyVirtualLoss, false);
+        Edge* E = computeUCBMaxEdge(CurrentNode, NumChildren,
+                                    VisitsAndVirtualLossOld, false, RetryEdge);
         // computeUCBMaxEdge() can return nullptr if many threads reaches on the
         // same leaf node.
         if (E == nullptr) {
@@ -132,9 +134,7 @@ Node* SearchWorker::collectOneLeaf() {
         // If `Target` is nullptr,
         // we have not extracted the child of this node.
         if (Target == nullptr) {
-            const bool IsBeingExpanded = E->markExpanding();
-
-            if (IsBeingExpanded) {
+            if (!CurrentNode->tryStartExpansion(E)) {
                 PStat->incrementNumConflictNodeAllocation();
                 cancelVirtualLoss(CurrentNode);
                 return nullptr;
@@ -161,7 +161,7 @@ Node* SearchWorker::collectOneLeaf() {
             return NewNodePtr;
         }
 
-        CurrentNode = E->getTarget();
+        CurrentNode = Target;
     }
 
     return CurrentNode;
@@ -236,65 +236,61 @@ void SearchWorker::searchForMate(Node* N) {
 }
 
 Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
-                                      uint64_t MyVirtualLoss,
-                                      bool regardNotVisitedWin) {
+                                      uint64_t PriorCounts,
+                                      bool regardNotVisitedWin,
+                                      const Edge* RetryEdge) {
     assert(NumChildren > 0);
-    const uint64_t CurrentVisitsAndVirtualLoss = N->getVisitsAndVirtualLoss();
-    const uint64_t CurrentVisits =
-        CurrentVisitsAndVirtualLoss & Node::VisitMask;
-
     if (MyCheckmateSearchEnabled && N->tryStartMateSearch()) {
         searchForMate(N);
     }
 
-    if (CurrentVisits == 1) {
-        // If the number of visit is equal to one, it means all children
-        // is not expanded yet. Recall the UCB fomular, the most promising edge
-        // is the edge with the highest prior. Since we have sorted the children
-        // along their prior, we can simply select 0-th edge if the virtual loss
-        // is zero.
-        if (MyVirtualLoss < NumChildren) {
-            if (MyVirtualLoss == 0) {
+    // The reservation RMW already returned a coherent N excluding ourselves.
+    // Only the first-visit shortcut needs to check for intervening claims.
+    assert((PriorCounts & Node::VisitMask) > 0);
+    if ((PriorCounts & Node::VisitMask) == 1) {
+        const uint64_t ArrivalRank = PriorCounts >> Node::VirtualLossShift;
+        const auto End = N->getExpandedEnd();
+        if (ArrivalRank == 0 && End == 0) {
+            return &N->getEdge()[0];
+        }
+        PriorCounts = N->getVisitsAndVirtualLoss() -
+                      (1ULL << Node::VirtualLossShift);
+        const uint64_t Rank =
+            std::min(ArrivalRank, PriorCounts >> Node::VirtualLossShift);
+        // The next move in arrival order is still free if all existing
+        // claims precede it. Otherwise inspect the individual edges.
+        if ((PriorCounts & Node::VisitMask) == 1 &&
+            (End == 0 ||
+             (End <= Rank && Rank < NumChildren && RetryEdge == nullptr))) {
+            if (Rank == 0) {
                 return &N->getEdge()[0];
-            } else {
-                // The preceding MyVirtualLoss edges have been claimed by
-                // concurrent descents. Speculatively take the next best
-                // edge, but only when it is the genuine UCB maximum with
-                // each claimed child modeled as one virtual visit whose
-                // win rate is zero: the claimed edge I then scores
-                // C * P[I] / (1 + 1) while an unvisited edge scores
-                // C * P[VL], so the speculative edge wins iff
-                // 2 * P[VL] > P[I] for every claimed I. The edges are
-                // sorted by prior, so checking I = 0 suffices. Otherwise
-                // the UCB maximum is a claimed edge and descending there
-                // cannot make progress, so give up this descent.
-                const double ThisPolicy =
-                    (double)N->getEdge()[MyVirtualLoss].getProbability();
-                const double TopPolicy =
-                    (double)N->getEdge()[0].getProbability();
-
-                if (2.0 * ThisPolicy > TopPolicy) {
-                    return &N->getEdge()[MyVirtualLoss];
-                } else {
-                    PStat->incrementNumSpeculativeFailedEdge();
-                    return nullptr;
-                }
             }
-        } else {
-            // Otherwise, skip going deeper at this node.
-            PStat->incrementNumTooManyVirtualLossEdge();
+            if (Rank >= NumChildren) {
+                PStat->incrementNumTooManyVirtualLossEdge();
+                return nullptr;
+            }
+            if (2.0 * N->getEdge()[Rank].getProbability() >
+                N->getEdge()[0].getProbability()) {
+                return &N->getEdge()[Rank];
+            }
+            LastBlockedEdge = &N->getEdge()[0];
+            PStat->incrementNumSpeculativeFailedEdge();
             return nullptr;
         }
     }
 
-    const uint64_t CurrentVirtualVisits = CurrentVisits + MyVirtualLoss;
-
+    const uint64_t CurrentVirtualVisits =
+        (PriorCounts & Node::VisitMask) + (PriorCounts >> Node::VirtualLossShift);
+    const double DrawValue = State->getSideToMove() == core::Black
+                                 ? Config.BlackDrawValue
+                                 : Config.WhiteDrawValue;
     const double Const =
         (std::log((double)(CurrentVirtualVisits + CBase) / (double)CBase) +
          CInit) *
         std::sqrt((double)CurrentVirtualVisits);
 
     Edge* UCBMaxEdge = nullptr;
+    const Edge* BlockedEdge = nullptr;
     double UCBMaxValue = std::numeric_limits<double>::lowest();
     bool IsAllTargetLoss = true;
     int32_t WinTargetPlyMin = 10000;
@@ -303,64 +299,42 @@ Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
     Edge* ShortestWinEdge = nullptr;
     Edge* LongestLossEdge = nullptr;
 
-    assert(CurrentVisits > 1);
-    assert(NumChildren > 0);
     for (uint16_t I = 0; I < NumChildren; ++I) {
         auto* const Edge = &N->getEdge()[I];
         auto* const Child = Edge->getTarget();
+        const auto Stats =
+            Child ? Child->getSearchStats() : Node::SearchStats{};
 
-        const uint64_t ChildVisitsAndVirtualLoss =
-            (Child != nullptr) ? Child->getVisitsAndVirtualLoss() : 0;
-
-        // The child is not visited yet.
-        if (Child == nullptr || ChildVisitsAndVirtualLoss == 0) {
-            double UCBValue;
-            const bool IsExpanding = Edge->isExpanding();
-            if (IsExpanding) {
-                // To consider the virtual loss, we simply
-                // use 0.0 as the win rate of the child.
-                UCBValue = Const * Edge->getProbability();
-            } else {
-                UCBValue = regardNotVisitedWin
-                               ? (1.0 + Const * Edge->getProbability())
-                               : (Const * Edge->getProbability());
-            }
-
-            // Since there is at least one unvisited child, which means
-            // the child is not solved, we don't know all children are loss
-            // states.
+        if (Stats.Visits == 0) {
+            // A claim without a published node represents one virtual visit.
+            // Once published, the child's own count is authoritative, even
+            // when an evaluation was cancelled and it is available again.
+            const uint64_t Pending = Child ? Stats.VirtualLoss
+                                           : (Edge->isExpanding() ? 1U : 0U);
             IsAllTargetLoss = false;
-
+            double UCBValue = Const * Edge->getProbability();
+            if (Pending != 0) {
+                PStat->incrementNumBeingExtractedChildren();
+                // If this worker just rolled back at this very edge, count
+                // its demand once locally. Other moves retain their scores.
+                const uint64_t RetryLoss = (Edge == RetryEdge) ? 1 : 0;
+                UCBValue /= (double)(1 + Pending + RetryLoss);
+            } else if (regardNotVisitedWin) {
+                UCBValue += 1.0;
+            }
             if (UCBValue > UCBMaxValue) {
                 UCBMaxValue = UCBValue;
-                UCBMaxEdge = Edge;
+                // If the best move is pending, retry after rolling back this
+                // descent instead of allocating a lower-scoring branch.
+                UCBMaxEdge = Pending == 0 ? Edge : nullptr;
+                BlockedEdge = Pending == 0 ? nullptr : Edge;
             }
-
-            // Concurrent descents can publish later children before this
-            // one. Only beyond the published range are all remaining moves
-            // unvisited, where prior order also bounds their UCB values.
-            // Read the boundary after the parent's acquire visit load above.
-            if (!IsExpanding && I + 1 >= N->getExpandedEnd()) {
+            if (Pending == 0 && I + 1 >= N->getExpandedEnd()) {
+                // The remaining moves are free and have no higher prior.
                 break;
             }
             continue;
         }
-
-        const uint64_t ChildVisits =
-            ChildVisitsAndVirtualLoss & Node::VisitMask;
-        const uint64_t ChildVirtualLoss =
-            ChildVisitsAndVirtualLoss >> Node::VirtualLossShift;
-
-        if (ChildVisits == 0 && ChildVirtualLoss > 0) {
-            // When the number of visits is zero and the number of
-            // virtual loss is larger than zero of a node,
-            // it means the node is being extracted.
-            IsAllTargetLoss = false;
-            PStat->incrementNumBeingExtractedChildren();
-            continue;
-        }
-
-        const uint64_t ChildVirtualVisits = ChildVisits + ChildVirtualLoss;
 
         const int32_t PlyToTerminal =
             static_cast<int32_t>(Child->getPlyToTerminalSolved());
@@ -403,13 +377,10 @@ Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
             continue;
         }
 
-        assert(Child != nullptr);
-        assert(ChildVirtualVisits > 0);
-        const double ChildWinRate =
-            computeWinRateOfChild(Child, ChildVisits, ChildVirtualVisits);
         const double UCBValue =
-            ChildWinRate +
-            Const * Edge->getProbability() / ((double)(1 + ChildVirtualVisits));
+            Stats.scoreFromParent(DrawValue) +
+            Const * Edge->getProbability() /
+                (double)(1 + Stats.virtualVisits());
 
         if (UCBValue > UCBMaxValue) {
             UCBMaxValue = UCBValue;
@@ -428,19 +399,10 @@ Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
     }
 
     if (UCBMaxEdge == nullptr) {
+        LastBlockedEdge = BlockedEdge;
         PStat->incrementNumUCBSelectionFailedEdge();
     }
     return UCBMaxEdge;
-}
-
-double SearchWorker::computeWinRateOfChild(Node* Child, uint64_t ChildVisits,
-                                           uint64_t ChildVirtualVisits) const {
-    const double DrawValue = (State->getSideToMove() == core::Black)
-                                 ? Config.BlackDrawValue
-                                 : Config.WhiteDrawValue;
-
-    return Child->getScoreFromParent(DrawValue, ChildVisits,
-                                     ChildVirtualVisits);
 }
 
 bool SearchWorker::doTask() {
@@ -721,10 +683,8 @@ logger::PVLog SearchWorkerMaster::getPVLog() const {
 
     Node* N = RootNode;
 
-    const uint64_t Visits =
-        RootNode->getVisitsAndVirtualLoss() & Node::VisitMask;
-
-    Log.NumNodes = Visits;
+    const auto Stats = N->getSearchStats();
+    Log.NumNodes = Stats.Visits;
     Log.CurrentSideToMove = RootSideToMove;
     Log.SolvedGameEndPly = N->getPlyToTerminalSolved();
     if (Log.SolvedGameEndPly > 0) {
@@ -734,12 +694,10 @@ logger::PVLog SearchWorkerMaster::getPVLog() const {
         Log.ExpectedScore = 0.0;
         Log.DrawRate = 0.0;
     } else {
-        if (Visits > 0) {
-            Log.ExpectedScore =
-                N->getExpectedScoreAccumulated() / (double)Visits;
-            // The counters can advance between these reads during search.
-            Log.DrawRate = std::clamp(
-                N->getDrawRateAccumulated() / (double)Visits, 0.0, 1.0);
+        if (Stats.Visits > 0) {
+            Log.ExpectedScore = Stats.ExpectedScoreSum / (double)Stats.Visits;
+            Log.DrawRate = std::clamp(Stats.DrawSum / (double)Stats.Visits,
+                                      0.0, 1.0);
         } else {
             Log.ExpectedScore = 0.5;
             Log.DrawRate = 0.0;

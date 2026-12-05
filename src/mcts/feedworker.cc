@@ -64,15 +64,12 @@ void FeedWorker::feedResult(Node* N, float* LegalPolicy, float WinRate,
             double ParentDrawRate = 0.0;
             const Node* Parent = N->getParent();
             if (Parent != nullptr) {
-                const uint64_t ParentVisits =
-                    Parent->getVisitsAndVirtualLoss() & Node::VisitMask;
-                if (ParentVisits > 0) {
+                const auto Stats = Parent->getSearchStats();
+                if (Stats.Visits > 0) {
                     ParentExpectedScore =
-                        Parent->getExpectedScoreAccumulated() /
-                        (double)ParentVisits;
+                        Stats.ExpectedScoreSum / (double)Stats.Visits;
                     ParentDrawRate = std::clamp(
-                        Parent->getDrawRateAccumulated() / (double)ParentVisits,
-                        0.0, 1.0);
+                        Stats.DrawSum / (double)Stats.Visits, 0.0, 1.0);
                 }
             }
             if (WinRateIsNaN) {

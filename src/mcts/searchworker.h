@@ -80,10 +80,9 @@ class SearchWorker : public worker::Worker {
     void immediateUpdateByDraw(Node*);
     void immediateUpdate(Node*);
 
-    Edge* computeUCBMaxEdge(Node*, uint16_t NumChildren, uint64_t MyVirtualLoss,
-                            bool regardNotVisitedWin);
-    double computeWinRateOfChild(Node* Child, uint64_t ChildVisits,
-                                 uint64_t ChildVirtualVisits) const;
+    Edge* computeUCBMaxEdge(Node*, uint16_t NumChildren, uint64_t PriorCounts,
+                            bool regardNotVisitedWin,
+                            const Edge* RetryEdge = nullptr);
     void incrementVirtualLosses(Node*);
 
     const bool MyCheckmateSearchEnabled;
@@ -101,6 +100,7 @@ class SearchWorker : public worker::Worker {
     solver::dfpn::Solver DfPnSolver;
     Statistics* PStat;
     uint32_t ConsecutiveNullLeaves;
+    const Edge* LastBlockedEdge;
 
     EvalCache::EvalInfo CacheEvalInfo;
 };

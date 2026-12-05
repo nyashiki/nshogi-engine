@@ -715,12 +715,11 @@ double Worker::computeWinRate(Frame* F, core::Color SideToMove,
 
 double Worker::computeWinRateOfChild(Frame* F, core::Color SideToMove,
                                      mcts::Node* Child) const {
-    const uint64_t ChildVisits = Child->getVisitsAndVirtualLoss();
     const double DrawValue = (SideToMove == core::Black)
                                  ? F->getStateConfig()->BlackDrawValue
                                  : F->getStateConfig()->WhiteDrawValue;
 
-    return Child->getScoreFromParent(DrawValue, ChildVisits, ChildVisits);
+    return Child->getSearchStats().scoreFromParent(DrawValue);
 }
 
 float Worker::computeQOfSelectedEdge(Frame* F, mcts::Edge* SelectedEdge) const {

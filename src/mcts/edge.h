@@ -80,10 +80,6 @@ struct Edge {
         return Move;
     }
 
-    bool markExpanding() {
-        return Expanding.exchange(true, std::memory_order_relaxed);
-    }
-
     void unmarkExpanding() {
         Expanding.store(false, std::memory_order_relaxed);
     }
@@ -95,6 +91,10 @@ struct Edge {
  private:
     // Publishing through Node also updates the UCB scan boundary.
     friend struct Node;
+
+    bool markExpanding() {
+        return Expanding.exchange(true, std::memory_order_relaxed);
+    }
 
     void setTarget(Pointer<Node>&& T) {
         assert(Target == nullptr);

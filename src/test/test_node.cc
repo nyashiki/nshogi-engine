@@ -211,4 +211,40 @@ TEST(NodeMateSearch, OnlyOneWorkerClaimsTheNode) {
     EXPECT_FALSE(N.tryStartMateSearch());
 }
 
+TEST(NodePublication, SearchStatsContainOnlyCompleteBackups) {
+    mcts::Node N(nullptr);
+    N.updateAncestors<false>(0.75f, 0.5f);
+    constexpr int Writers = 4, Iterations = 10000;
+    std::barrier Start(Writers + 1);
+    std::atomic<int> Finished{0};
+    std::vector<std::thread> Threads;
+    for (int I = 0; I < Writers; ++I) {
+        Threads.emplace_back([&] {
+            Start.arrive_and_wait();
+            for (int J = 0; J < Iterations; ++J) {
+                N.incrementVirtualLoss();
+                N.updateAncestors(0.75f, 0.5f);
+            }
+            ++Finished;
+        });
+    }
+    Start.arrive_and_wait();
+    size_t Mixed = 0;
+    do {
+        const auto Stats = N.getSearchStats();
+        // Each completed visit has exactly representable values. This also
+        // catches a mixed snapshot whose average happens to be within [0,1].
+        if (Stats.ExpectedScoreSum != 0.625 * (double)Stats.Visits ||
+            Stats.DrawSum != 0.5 * (double)Stats.Visits ||
+            Stats.VirtualLoss > Writers) {
+            ++Mixed;
+        }
+    } while (Finished.load() != Writers);
+    for (auto& Thread : Threads) {
+        Thread.join();
+    }
+    EXPECT_EQ(Mixed, 0U);
+    EXPECT_EQ(N.getVisitsAndVirtualLoss(), 1U + Writers * Iterations);
+}
+
 } // namespace

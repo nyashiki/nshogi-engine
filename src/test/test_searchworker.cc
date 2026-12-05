@@ -67,8 +67,7 @@ class SelectionProbe : public mcts::SearchWorker {
 
     mcts::Edge* select(mcts::Node* N, bool RegardUnvisitedWin = false) {
         const uint64_t Previous = N->incrementVirtualLoss();
-        auto* E = computeUCBMaxEdge(N, N->getNumChildren(),
-                                    Previous >> mcts::Node::VirtualLossShift,
+        auto* E = computeUCBMaxEdge(N, N->getNumChildren(), Previous,
                                     RegardUnvisitedWin);
         N->decrementVirtualLoss();
         return E;
@@ -425,14 +424,13 @@ TEST_F(UCBSelection, SlowRootEvaluationRemainsPrivateToItsOwner) {
 TEST_P(PausedUCBSelection, LaterEvaluatedChildIsConsidered) {
     auto* Root = makeRoot();
     const uint64_t BeforeA = Root->incrementVirtualLoss();
-    auto* EdgeA = Worker.computeUCBMaxEdge(
-        Root, Root->getNumChildren(), BeforeA >> mcts::Node::VirtualLossShift,
-        false);
+    auto* EdgeA =
+        Worker.computeUCBMaxEdge(Root, Root->getNumChildren(), BeforeA, false);
     ASSERT_EQ(EdgeA, &Root->getEdge()[0]);
     // Pause descent A on either side of markExpanding(). Descent B can
     // complete in both schedules while A's virtual loss remains in place.
     if (GetParam()) {
-        EXPECT_FALSE(EdgeA->markExpanding());
+        EXPECT_TRUE(Root->tryStartExpansion(EdgeA));
     }
 
     SelectionProbe B(&Allocator, &Stat);
@@ -677,5 +675,222 @@ INSTANTIATE_TEST_SUITE_P(FirstSolver, MateSearchEntry, testing::Bool(),
                          [](const testing::TestParamInfo<bool>& Info) {
                              return Info.param ? "OnEnqueue" : "OnRevisit";
                          });
+
+TEST_F(UCBSelection, EarlierReservationsCompletingDoNotInflateParentPUCT) {
+    auto* Root = makeRoot();
+    Root->getEdge()[0].setProbability(0.55f);
+    Root->getEdge()[1].setProbability(0.45f);
+    for (uint16_t I = 2; I < Root->getNumChildren(); ++I) {
+        Root->getEdge()[I].setProbability(0.0f);
+    }
+    for (uint16_t I = 0; I < 2; ++I) {
+        mcts::Pointer<mcts::Node> Child;
+        auto* N = Child.malloc(&Allocator, Root);
+        Root->publishChild(&Root->getEdge()[I], std::move(Child));
+        N->updateAncestors<false>(I == 0 ? 1.0f : 0.3f, 0.0f);
+    }
+    auto* Second = Root->getEdge()[1].getTarget();
+    for (int I = 0; I < 4; ++I) {
+        Root->incrementVirtualLoss();
+        Second->incrementVirtualLoss();
+    }
+    const uint64_t Before = Root->incrementVirtualLoss();
+    for (int I = 0; I < 4; ++I) {
+        Second->updateAncestors(0.3f, 0.0f);
+    }
+    // Excluding this descent, N was 3+4 and is now 7+0. Using 7+4
+    // instead reverses the two moves' PUCT ranking.
+    EXPECT_EQ(Worker.computeUCBMaxEdge(Root, Root->getNumChildren(), Before,
+                                      false),
+              &Root->getEdge()[1]);
+    Root->decrementVirtualLoss();
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 7U);
+}
+
+TEST_F(UCBSelection, SynchronousDescentsMatchFullPUCTWithoutVirtualLoss) {
+    mcts::EvaluationQueue Queue(1);
+    Queue.open();
+    SelectionProbe Serial(&Allocator, &Stat, false, &Queue);
+    auto* Root = Tree.updateRoot(Initial, false);
+    Config.BlackDrawValue = 0.2f;
+    Config.WhiteDrawValue = 0.8f;
+    Serial.updateRoot(Initial, Config, Root);
+
+    for (uint32_t Visit = 0; Visit < 512; ++Visit) {
+        SCOPED_TRACE(Visit);
+        auto Expected = Initial.clone();
+        auto* N = Root;
+        // Exhaustively rank all moves with just the completed visits. Feed
+        // each leaf before the next descent so the reference has no losses.
+        while (N && N->getVisitsAndVirtualLoss() > 0 &&
+               N->getNumChildren() > 0 &&
+               N->getRepetitionStatus() == core::RepetitionStatus::NoRepetition &&
+               N->getPlyToTerminalSolved() == 0) {
+            const double ParentN = (double)N->getVisitsAndVirtualLoss();
+            const double C = (std::log((ParentN + 19652.0) / 19652.0) + 1.25) *
+                             std::sqrt(ParentN);
+            const double D = Expected.getSideToMove() == core::Black
+                                 ? Config.BlackDrawValue
+                                 : Config.WhiteDrawValue;
+            mcts::Edge* Best = nullptr;
+            double BestScore = -1.0;
+            for (uint16_t I = 0; I < N->getNumChildren(); ++I) {
+                auto* E = &N->getEdge()[I];
+                const auto* Child = E->getTarget();
+                const double Count =
+                    Child ? (double)Child->getVisitsAndVirtualLoss() : 0.0;
+                double Q = 0.0;
+                if (Count > 0) {
+                    ASSERT_EQ(Child->getPlyToTerminalSolved(), 0);
+                    Q = (Count - Child->getExpectedScoreAccumulated() +
+                         (D - 0.5) * Child->getDrawRateAccumulated()) / Count;
+                }
+                const double Score =
+                    Q + C * E->getProbability() / (1.0 + Count);
+                if (Score > BestScore) {
+                    Best = E;
+                    BestScore = Score;
+                }
+            }
+            ASSERT_NE(Best, nullptr);
+            Expected.doMove(Expected.getMove32FromMove16(Best->getMove()));
+            N = Best->getTarget();
+        }
+
+        Serial.doTask();
+        ASSERT_EQ(Serial.state().getPly(), Expected.getPly());
+        for (uint16_t I = 0; I < Expected.getPly(false); ++I) {
+            ASSERT_EQ(Serial.state().getHistoryMove(I),
+                      Expected.getHistoryMove(I));
+        }
+        const auto Leaves = std::get<1>(Queue.get(1));
+        if (Leaves.empty()) {
+            // Repetitions and other terminal leaves back up immediately.
+            ASSERT_EQ(Root->getVisitsAndVirtualLoss(), Visit + 1);
+            continue;
+        }
+        ASSERT_EQ(Leaves.size(), 1U);
+        auto* Leaf = Leaves.front();
+        std::vector<float> Policy(Leaf->getNumChildren());
+        float Sum = 0;
+        for (std::size_t I = 0; I < Policy.size(); ++I) {
+            Policy[I] = (float)(1 + Leaf->getEdge()[I].getMove().value() % 31);
+            Sum += Policy[I];
+        }
+        for (float& P : Policy) {
+            P /= Sum;
+        }
+        const float Win = (float)(Visit % 9) / 8.0f;
+        const float Draw = (float)(Visit % 5) / 4.0f;
+        Leaf->setEvaluation(Policy.data(), Win, Draw);
+        Leaf->sort();
+        Leaf->updateAncestors(Win, Draw);
+        ASSERT_EQ(Root->getVisitsAndVirtualLoss(), Visit + 1);
+    }
+}
+
+TEST_F(UCBSelection, PendingExpansionHasSameWeightBeforeAndAfterPublication) {
+    for (bool Published : {false, true}) {
+        for (bool HasVisitedChild : {false, true}) {
+            for (float SecondPrior : {0.45f, 0.25f, 0.1f}) {
+                SCOPED_TRACE(testing::Message() << Published << " "
+                                               << HasVisitedChild << " "
+                                               << SecondPrior);
+                auto* Root = makeRoot();
+                Root->getEdge()[0].setProbability(0.5f);
+                Root->getEdge()[1].setProbability(SecondPrior);
+                Root->getEdge()[2].setProbability(0.0f);
+                if (HasVisitedChild) {
+                    mcts::Pointer<mcts::Node> Child;
+                    auto* N = Child.malloc(&Allocator, Root);
+                    Root->publishChild(&Root->getEdge()[2], std::move(Child));
+                    N->updateAncestors<false>(1.0f, 0.0f);
+                }
+                Root->incrementVirtualLoss();
+                auto* Top = &Root->getEdge()[0];
+                ASSERT_TRUE(Root->tryStartExpansion(Top));
+                if (Published) {
+                    mcts::Pointer<mcts::Node> Child;
+                    Child.malloc(&Allocator, Root)->incrementVirtualLoss();
+                    Root->publishChild(Top, std::move(Child));
+                }
+
+                // A tie retains the earlier move. A weaker alternate must
+                // not grow a new branch just because the best move is busy.
+                auto* Leaf = Worker.collectOneLeaf();
+                if (SecondPrior > 0.25f) {
+                    ASSERT_NE(Leaf, nullptr);
+                    EXPECT_EQ(Leaf, Root->getEdge()[1].getTarget());
+                    Leaf->decrementVirtualLoss();
+                    Root->decrementVirtualLoss();
+                } else {
+                    EXPECT_EQ(Leaf, nullptr);
+                    EXPECT_EQ(Root->getEdge()[1].getTarget(), nullptr);
+                    if (SecondPrior == 0.1f) {
+                        for (int Retry = 0; Retry < 8; ++Retry) {
+                            EXPECT_EQ(Worker.collectOneLeaf(), nullptr);
+                        }
+                    }
+                }
+                EXPECT_EQ(Stat.numConflictNodeAllocation(), 0U);
+                EXPECT_EQ(Root->getPlyToTerminalSolved(), 0);
+                if (Published) {
+                    Top->getTarget()->decrementVirtualLoss();
+                } else {
+                    Top->unmarkExpanding();
+                }
+                Root->decrementVirtualLoss();
+                EXPECT_EQ(Root->getVisitsAndVirtualLoss(),
+                          HasVisitedChild ? 2U : 1U);
+                // A failed allocation or a cancelled evaluation frees the move.
+                Worker.updateRoot(Initial, Config, Root);
+                EXPECT_EQ(Worker.select(Root, true), Top);
+            }
+        }
+    }
+}
+
+TEST_F(UCBSelection, RetryAtTheSamePendingEdgeUsesOneLocalVirtualLoss) {
+    auto* Root = makeRoot();
+    Root->getEdge()[0].setProbability(0.5f);
+    Root->getEdge()[1].setProbability(0.2f);
+    Root->getEdge()[2].setProbability(0.0f);
+    Root->incrementVirtualLoss();
+    auto* Top = &Root->getEdge()[0];
+    ASSERT_TRUE(Root->tryStartExpansion(Top));
+
+    ASSERT_EQ(Worker.collectOneLeaf(), nullptr); // 0.5 / 2 > 0.2
+    SelectionProbe Other(&Allocator, &Stat);
+    Other.updateRoot(Initial, Config, Root);
+    EXPECT_EQ(Other.collectOneLeaf(), nullptr);
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(),
+              1ULL | (1ULL << mcts::Node::VirtualLossShift));
+
+    auto* Leaf = Worker.collectOneLeaf(); // 0.5 / 3 < 0.2
+    ASSERT_NE(Leaf, nullptr);
+    EXPECT_EQ(Leaf, Root->getEdge()[1].getTarget());
+    Leaf->decrementVirtualLoss();
+    Root->decrementVirtualLoss();
+    Top->unmarkExpanding();
+    Root->decrementVirtualLoss();
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 1U);
+}
+
+TEST_F(UCBSelection, ParentReservationsDoNotHideAnAvailableEdge) {
+    auto* Root = makeRoot();
+    const auto Count = Root->getNumChildren();
+    // All descents have reserved the parent, but just one has claimed an
+    // edge. Edge 1 beats edge 0 with its one actual virtual loss.
+    for (uint16_t I = 0; I < Count; ++I) {
+        Root->incrementVirtualLoss();
+    }
+    ASSERT_TRUE(Root->tryStartExpansion(&Root->getEdge()[0]));
+    EXPECT_EQ(Worker.select(Root), &Root->getEdge()[1]);
+    Root->getEdge()[0].unmarkExpanding();
+    for (uint16_t I = 0; I < Count; ++I) {
+        Root->decrementVirtualLoss();
+    }
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 1U);
+}
 
 } // namespace

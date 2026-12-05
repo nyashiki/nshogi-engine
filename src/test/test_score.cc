@@ -40,8 +40,8 @@ TEST(Score, AveragesWinAndDrawReturnsBeforeApplyingDrawValue) {
     EXPECT_DOUBLE_EQ(N.getScore(0.5), 0.75);
     EXPECT_DOUBLE_EQ(N.getScore(0.2), 0.6);
     EXPECT_DOUBLE_EQ(N.getScore(0.8), 0.9);
-    EXPECT_DOUBLE_EQ(N.getScoreFromParent(0.5, 2, 2), 0.25);
-    EXPECT_DOUBLE_EQ(N.getScoreFromParent(0.8, 2, 2), 0.4);
+    EXPECT_DOUBLE_EQ(N.getSearchStats().scoreFromParent(0.5), 0.25);
+    EXPECT_DOUBLE_EQ(N.getSearchStats().scoreFromParent(0.8), 0.4);
 }
 
 TEST(Score, BackupFlipsScoreButPreservesDrawAndRawPredictions) {
@@ -78,7 +78,7 @@ TEST(Score, CertainDrawIgnoresConditionalWinRate) {
 
         for (double DrawValue : {0.0, 0.2, 0.5, 0.8, 1.0}) {
             EXPECT_DOUBLE_EQ(Child.getScore(DrawValue), DrawValue);
-            EXPECT_DOUBLE_EQ(Child.getScoreFromParent(DrawValue, 1, 1),
+            EXPECT_DOUBLE_EQ(Child.getSearchStats().scoreFromParent(DrawValue),
                              DrawValue);
         }
     }
@@ -89,7 +89,7 @@ TEST(Score, WithoutDrawsMatchesOrdinaryWinRate) {
     N.updateAncestors<false>(0.25f, 0.0f);
     for (double DrawValue : {0.0, 0.2, 0.5, 0.8, 1.0}) {
         EXPECT_DOUBLE_EQ(N.getScore(DrawValue), 0.25);
-        EXPECT_DOUBLE_EQ(N.getScoreFromParent(DrawValue, 1, 1), 0.75);
+        EXPECT_DOUBLE_EQ(N.getSearchStats().scoreFromParent(DrawValue), 0.75);
     }
 }
 
@@ -99,12 +99,12 @@ TEST(Score, VirtualLossPenalizesTheEntireParentScore) {
     Child.updateAncestors<false>(0.0f, 0.0f);
     Child.updateAncestors<false>(0.5f, 1.0f);
     // Parent has one win and one draw worth .8: total 1.8 points.
-    EXPECT_DOUBLE_EQ(Child.getScoreFromParent(0.8, 2, 2), 0.9);
+    EXPECT_DOUBLE_EQ(Child.getSearchStats().scoreFromParent(0.8), 0.9);
     for (int I = 0; I < 2; ++I) {
         Child.incrementVirtualLoss();
         Parent.incrementVirtualLoss();
     }
-    EXPECT_DOUBLE_EQ(Child.getScoreFromParent(0.8, 2, 4), 0.45);
+    EXPECT_DOUBLE_EQ(Child.getSearchStats().scoreFromParent(0.8), 0.45);
     // Selfplay/root statistics exclude virtual visits.
     EXPECT_DOUBLE_EQ(Parent.getScore(0.8), 0.9);
 
@@ -114,11 +114,13 @@ TEST(Score, VirtualLossPenalizesTheEntireParentScore) {
         EXPECT_EQ(N->getVisitsAndVirtualLoss() >> Node::VirtualLossShift, 1U);
         EXPECT_DOUBLE_EQ(N->getDrawRateAccumulated(), 2.0);
     }
-    EXPECT_DOUBLE_EQ(Child.getScoreFromParent(0.8, 3, 4), 0.65);
+    EXPECT_DOUBLE_EQ(Child.getSearchStats().scoreFromParent(0.8), 0.65);
 
     Node Draw(nullptr);
     Draw.updateAncestors<false>(0.5f, 1.0f);
-    EXPECT_DOUBLE_EQ(Draw.getScoreFromParent(0.8, 1, 2), 0.4);
+    Draw.incrementVirtualLoss();
+    EXPECT_DOUBLE_EQ(Draw.getSearchStats().scoreFromParent(0.8), 0.4);
+    Draw.decrementVirtualLoss();
 }
 
 TEST(Score, MixedPredictionsAgreeWithAverageOutcomeProbabilities) {
@@ -145,7 +147,7 @@ TEST(Score, MixedPredictionsAgreeWithAverageOutcomeProbabilities) {
             EXPECT_NEAR(Parent.getScore(DrawValue),
                         (LossSum + DrawValue * DrawSum) / (double)Visits,
                         1e-12);
-            EXPECT_NEAR(Child.getScoreFromParent(DrawValue, Visits, Visits),
+            EXPECT_NEAR(Child.getSearchStats().scoreFromParent(DrawValue),
                         Parent.getScore(DrawValue), 1e-12);
         }
     }
@@ -185,7 +187,7 @@ TEST(Score, FallbackRecoversConditionalRateFromSearchStatistics) {
     const double D = 1.0 - 1.0 / 1024;
     EXPECT_DOUBLE_EQ(
         score::toConditionalWinRate(score::toExpectedScore(0.25, D), D), 0.25);
-    // Independently read atomic counters may transiently be inconsistent.
+    // Inconsistent inputs to the conversion are clamped to a probability.
     EXPECT_DOUBLE_EQ(score::toConditionalWinRate(0.0, 0.5), 0.0);
     EXPECT_DOUBLE_EQ(score::toConditionalWinRate(1.0, 0.5), 1.0);
 }

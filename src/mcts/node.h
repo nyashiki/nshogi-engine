@@ -11,6 +11,7 @@
 #define NSHOGI_ENGINE_MCTS_NODE_H
 
 #include "../allocator/allocator.h"
+#include "../lock/spinlock.h"
 #include "../math/fixedpoint.h"
 #include "../math/score.h"
 #include "edge.h"
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <iostream>
+#include <mutex>
 #include <nshogi/core/movelist.h>
 #include <nshogi/core/state.h>
 #include <nshogi/core/types.h>
@@ -29,18 +31,6 @@
 namespace nshogi {
 namespace engine {
 namespace mcts {
-
-namespace {
-
-void addAtomicDouble(std::atomic<double>* X, double T) {
-    double Expected = X->load(std::memory_order_relaxed);
-    double Desired;
-    do {
-        Desired = Expected + T;
-    } while (!X->compare_exchange_weak(Expected, Desired));
-}
-
-} // namespace
 
 struct Node {
  public:
@@ -81,19 +71,15 @@ struct Node {
         return Edges;
     }
 
+    inline bool tryStartExpansion(Edge* E) {
+        includeInExpandedRange(E);
+        return !E->markExpanding();
+    }
+
     inline void publishChild(Edge* E, Pointer<Node>&& Child) {
         assert(Child != nullptr);
         assert(Child->getParent() == this);
-        assert(E >= Edges.get() && E < Edges.get() + NumChildren);
-        const uint16_t End = static_cast<uint16_t>(E - Edges.get() + 1);
-
-        // Record the range before making the child visible. Concurrent
-        // publishers may finish out of prior order, so never shrink it.
-        uint16_t Previous = ExpandedEnd.load(std::memory_order_relaxed);
-        while (Previous < End && !ExpandedEnd.compare_exchange_weak(
-                                     Previous, End, std::memory_order_release,
-                                     std::memory_order_relaxed)) {
-        }
+        includeInExpandedRange(E);
         E->setTarget(std::move(Child));
     }
 
@@ -135,25 +121,50 @@ struct Node {
         return DrawRateAccumulated.load(std::memory_order_acquire);
     }
 
-    // Score from this node's side to move, with draws worth DrawValue.
-    inline double getScore(double DrawValue) const {
-        const uint64_t Visits = getVisitsAndVirtualLoss() & VisitMask;
-        assert(Visits > 0);
-        return math::score::withDrawValue(getExpectedScoreAccumulated(),
-                                          getDrawRateAccumulated(), DrawValue) /
-               (double)Visits;
+    struct SearchStats {
+        uint64_t Visits;
+        uint64_t VirtualLoss;
+        double ExpectedScoreSum;
+        double DrawSum;
+
+        uint64_t virtualVisits() const {
+            return Visits + VirtualLoss;
+        }
+
+        double scoreFromParent(double DrawValue) const {
+            assert(Visits > 0);
+            return math::score::withDrawValue((double)Visits - ExpectedScoreSum,
+                                              DrawSum, DrawValue) /
+                   (double)virtualVisits();
+        }
+    };
+
+    SearchStats getSearchStats() const {
+        for (;;) {
+            const uint64_t Counts = getVisitsAndVirtualLoss();
+            const uint64_t Visits = Counts & VisitMask;
+            const uint64_t VirtualLoss = Counts >> VirtualLossShift;
+            if (Visits == 0) {
+                return {0, VirtualLoss, 0.0, 0.0};
+            }
+            const double Score = getExpectedScoreAccumulated();
+            const double Draw = getDrawRateAccumulated();
+            // Seeing either new sum also acquires its writer's lock operation.
+            // If that writer has unlocked, its visit increment is visible to
+            // the final check. Reservations alone do not change the sums.
+            if (!BackupLock.isLocked() &&
+                (VisitsAndVirtualLoss.load(std::memory_order_relaxed) &
+                 VisitMask) == Visits) {
+                return {Visits, VirtualLoss, Score, Draw};
+            }
+        }
     }
 
-    // Use the visit snapshot taken by edge selection. VirtualVisits includes
-    // the real visits; each extra visit is a virtual loss (zero parent score).
-    inline double getScoreFromParent(double DrawValue, uint64_t Visits,
-                                     uint64_t VirtualVisits) const {
-        assert(Visits > 0);
-        assert(VirtualVisits >= Visits);
-        return math::score::withDrawValue((double)Visits -
-                                              getExpectedScoreAccumulated(),
-                                          getDrawRateAccumulated(), DrawValue) /
-               (double)VirtualVisits;
+    inline double getScore(double DrawValue) const {
+        const auto Stats = getSearchStats();
+        assert(Stats.Visits > 0);
+        return math::score::withDrawValue(Stats.ExpectedScoreSum, Stats.DrawSum,
+                                          DrawValue) / (double)Stats.Visits;
     }
 
     inline int16_t getPlyToTerminalSolved() const {
@@ -224,13 +235,7 @@ struct Node {
         Node* N = this;
 
         do {
-            N->addExpectedScore(ExpectedScore);
-            N->addDrawRate(DrawRate);
-            if constexpr (DecrementVirtualLoss) {
-                N->incrementVisitsAndDecrementVirtualLoss();
-            } else {
-                N->incrementVisits();
-            }
+            N->recordVisit<DecrementVirtualLoss>(ExpectedScore, DrawRate);
 
             N = N->getParent();
             if (N == nullptr) {
@@ -240,24 +245,10 @@ struct Node {
             // Flip.
             // Manually write flip version instead of
             // using `Flip` variable to unroll the loop.
-            N->addExpectedScore(FlipExpectedScore);
-            N->addDrawRate(DrawRate);
-            if constexpr (DecrementVirtualLoss) {
-                N->incrementVisitsAndDecrementVirtualLoss();
-            } else {
-                N->incrementVisits();
-            }
+            N->recordVisit<DecrementVirtualLoss>(FlipExpectedScore, DrawRate);
 
             N = N->getParent();
         } while (N != nullptr);
-    }
-
-    inline void addExpectedScore(double ExpectedScore) {
-        addAtomicDouble(&ExpectedScoreAccumulated, ExpectedScore);
-    }
-
-    inline void addDrawRate(double DrawRate) {
-        addAtomicDouble(&DrawRateAccumulated, DrawRate);
     }
 
     inline core::RepetitionStatus getRepetitionStatus() const {
@@ -346,9 +337,9 @@ struct Node {
             }
 
             // Rank accumulated neutral scores from the parent's perspective.
+            const auto Stats = Child->getSearchStats();
             const double ChildScore =
-                (double)(Child->getVisitsAndVirtualLoss() & VisitMask) -
-                Child->getExpectedScoreAccumulated();
+                (double)Stats.Visits - Stats.ExpectedScoreSum;
 
             if (ChildScore > ScoreMax) {
                 ScoreMax = ChildScore;
@@ -391,6 +382,33 @@ struct Node {
     }
 
  private:
+    template <bool DecrementVirtualLoss>
+    void recordVisit(double Score, double Draw) {
+        // Lock only this node, releasing it before moving to its parent.
+        std::lock_guard Guard(BackupLock);
+        ExpectedScoreAccumulated.store(
+            ExpectedScoreAccumulated.load(std::memory_order_relaxed) + Score,
+            std::memory_order_release);
+        DrawRateAccumulated.store(
+            DrawRateAccumulated.load(std::memory_order_relaxed) + Draw,
+            std::memory_order_release);
+        if constexpr (DecrementVirtualLoss) {
+            incrementVisitsAndDecrementVirtualLoss();
+        } else {
+            incrementVisits();
+        }
+    }
+
+    void includeInExpandedRange(Edge* E) {
+        assert(E >= Edges.get() && E < Edges.get() + NumChildren);
+        const uint16_t End = static_cast<uint16_t>(E - Edges.get() + 1);
+        uint16_t Previous = ExpandedEnd.load(std::memory_order_relaxed);
+        while (Previous < End && !ExpandedEnd.compare_exchange_weak(
+                                     Previous, End, std::memory_order_release,
+                                     std::memory_order_relaxed)) {
+        }
+    }
+
     // Parent changes only while search/evaluation workers are stopped.
     Node* Parent;
     // Expansion and evaluation have one owner until the first release visit
@@ -398,9 +416,10 @@ struct Node {
     // reading these fields, Edges, its moves/priors, or the raw predictions and
     // repetition below. Edge::Ready publishes construction, not evaluation.
     uint16_t NumChildren;
-    // Exclusive upper bound of published child indices, including in-flight
-    // publication. Fits in the padding before Edges; reset only with Edges.
+    // Exclusive upper bound of claimed or published child indices. A failed
+    // allocation can leave a hole in this range.
     std::atomic<uint16_t> ExpandedEnd;
+    lock::SpinLock BackupLock;
     Pointer<Edge> Edges;
 
     // Variables updated in search iteration.
