@@ -17,23 +17,31 @@
 #include <condition_variable>
 #include <mutex>
 #include <queue>
+#include <tuple>
+#include <vector>
 
 namespace nshogi {
 namespace engine {
 namespace mcts {
 
+struct Batch;
+
 class EvaluationQueue {
  public:
-    EvaluationQueue(std::size_t MaxSize);
+    // A nonzero threshold enables sharing when requests start to queue up.
+    EvaluationQueue(std::size_t MaxSize, std::size_t ShareAtSize = 0);
 
     bool isOpen() const;
     void open();
     void close();
     bool add(const core::State&, const core::StateConfig&, Node*);
-    auto get(std::size_t NumElements)
+    // With sharing enabled the consumer owns the returned features until
+    // finishBatch() detaches all nodes waiting for each inference result.
+    auto get(std::size_t NumElements, bool* HasPending = nullptr)
         -> std::tuple<std::vector<core::Color>, std::vector<Node*>,
                       std::vector<global_config::FeatureType>,
                       std::vector<uint64_t>>;
+    std::size_t finishBatch(Batch& Results);
     std::size_t count() const;
 
     // Blocks until the queue has at least one element, the queue gets
@@ -41,7 +49,20 @@ class EvaluationQueue {
     bool waitForElements(std::chrono::microseconds Timeout);
 
  private:
+    struct PendingEvaluation {
+        uint64_t Hash = 0;
+        Node* First = nullptr;
+        const ml::FeatureBitboard* Features = nullptr;
+        std::vector<Node*> Followers;
+
+        bool matches(uint64_t Key, const global_config::FeatureType& Input,
+                     const Node* Other) const;
+    };
+
+    PendingEvaluation& pending(uint64_t Hash);
+
     const std::size_t MaxQueueSize;
+    const std::size_t SharingThreshold;
     bool IsOpen;
     mutable std::mutex Mutex;
     std::condition_variable CV;
@@ -49,6 +70,10 @@ class EvaluationQueue {
     std::queue<
         std::tuple<core::Color, Node*, global_config::FeatureType, uint64_t>>
         Queue;
+    // Direct-mapped hints under Mutex. A collision takes the normal path.
+    std::vector<PendingEvaluation> Pending;
+    std::size_t NumTracked = 0;
+    std::size_t NumFollowers = 0;
 };
 
 } // namespace mcts

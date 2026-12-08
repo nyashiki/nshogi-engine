@@ -35,6 +35,7 @@
 #endif
 
 #include "../math/math.h"
+#include <cassert>
 #include <nshogi/ml/math.h>
 
 namespace nshogi {
@@ -123,11 +124,8 @@ bool EvaluationWorker::doTask() {
 }
 
 void EvaluationWorker::getBatch() {
-    if (BatchCount >= BatchSizeMax) {
-        return;
-    }
-
-    auto Elements = EQueue->get(BatchSizeMax - BatchCount);
+    assert(BatchCount == 0);
+    auto Elements = EQueue->get(BatchSizeMax, &BatchHasPending);
 
     auto SideToMoves = std::move(std::get<0>(Elements));
 
@@ -136,7 +134,7 @@ void EvaluationWorker::getBatch() {
     }
 
     auto Nodes = std::move(std::get<1>(Elements));
-    auto FeatureStacks = std::move(std::get<2>(Elements));
+    auto& Features = std::get<2>(Elements);
     auto Hashes = std::move(std::get<3>(Elements));
 
     for (std::size_t I = 0; I < SideToMoves.size(); ++I) {
@@ -147,10 +145,13 @@ void EvaluationWorker::getBatch() {
         std::memcpy(
             static_cast<void*>(Evaluator->getFeatureBitboards() +
                                BatchCount * global_config::FeatureType::size()),
-            FeatureStacks[I].data(),
+            Features[I].data(),
             global_config::FeatureType::size() * sizeof(ml::FeatureBitboard));
 
         ++BatchCount;
+    }
+    if (BatchHasPending) {
+        PendingFeatures = std::move(Features);
     }
 }
 
@@ -216,6 +217,13 @@ std::unique_ptr<Batch> EvaluationWorker::doInference() {
         std::move(PolicyOffsets), std::move(LegalPolicies), std::move(WinRates),
         std::move(DrawRates));
 
+    if (BatchHasPending) {
+        const auto Shared = EQueue->finishBatch(*B);
+        if (Shared != 0) {
+            PStat->addPendingCacheHits(Shared);
+        }
+        PendingFeatures.clear();
+    }
     return B;
 }
 

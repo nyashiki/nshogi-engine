@@ -17,6 +17,8 @@
 #include <memory>
 #include <mutex>
 #include <queue>
+#include <span>
+#include <vector>
 
 namespace nshogi {
 namespace engine {
@@ -47,14 +49,37 @@ struct Batch {
         return MyNodes[Index];
     }
 
+    void takeFollowers(std::size_t Index, std::vector<Node*>& Nodes) {
+        if (Followers.empty()) {
+            Followers.resize(Size);
+        }
+        Followers[Index].swap(Nodes);
+    }
+
+    std::span<Node* const> followers(std::size_t Index) const {
+        if (Followers.empty()) {
+            return {};
+        }
+        return Followers[Index];
+    }
+
+    // Called after backing up a fallback evaluation. Its position must be
+    // skipped by the subsequent cache pass.
+    void excludeFromCache(std::size_t Index) {
+        MyNodes[Index] = nullptr;
+    }
+
+    uint16_t numLegalMoves(std::size_t Index) const {
+        return static_cast<uint16_t>(MyPolicyOffsets[Index + 1] -
+                                     MyPolicyOffsets[Index]);
+    }
+
     uint64_t hash(std::size_t Index) const {
         return MyHashes[Index];
     }
 
-    // The policy logits of the legal moves of the position, aligned
-    // with the edge order of node(Index) (node(Index)->getNumChildren()
-    // entries). The consumer may update the values in place (e.g.
-    // apply softmax).
+    // The numLegalMoves(Index) logits are in the original legal-move order.
+    // The consumer applies softmax in place before storing the policy.
     float* legalPolicy(std::size_t Index) const {
         return MyLegalPolicies.get() + MyPolicyOffsets[Index];
     }
@@ -76,6 +101,7 @@ struct Batch {
     std::unique_ptr<float[]> MyLegalPolicies;
     std::unique_ptr<float[]> MyWinRates;
     std::unique_ptr<float[]> MyDrawRates;
+    std::vector<std::vector<Node*>> Followers;
 };
 
 class FeedQueue {

@@ -28,11 +28,12 @@ class FeedWorker : public worker::Worker {
     bool doTask() override;
 
  private:
-    void feedResults(std::unique_ptr<Batch>&&);
+    template <bool NaNFallbackEnabled>
+    void feedResults(Batch&);
 
     template <bool NaNFallbackEnabled>
-    void feedResult(Node* N, float* LegalPolicy, float WinRate, float DrawRate,
-                    uint64_t Hash);
+    bool feedResult(Node* First, std::span<Node* const> Followers,
+                    float* LegalPolicy, float WinRate, float DrawRate);
 
     const Context* PContext;
     FeedQueue* Queue;

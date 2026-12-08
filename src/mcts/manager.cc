@@ -10,6 +10,7 @@
 #include "manager.h"
 #include "../io/book.h"
 
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <random>
@@ -157,8 +158,13 @@ void Manager::setupSearchTree() {
 
 void Manager::setupEvaluationQueue(std::size_t BatchSize, std::size_t NumGPUs,
                                    std::size_t NumEvaluationWorkersPerGPU) {
-    EQueue = std::make_unique<EvaluationQueue>(BatchSize * NumGPUs *
-                                               NumEvaluationWorkersPerGPU * 64);
+    // Mate searches can keep actual batches well below the configured maximum.
+    // Start sharing once two requests per search worker have accumulated.
+    const auto ShareAtSize =
+        std::min(BatchSize, 2 * PContext->getNumSearchThreads());
+    EQueue = std::make_unique<EvaluationQueue>(
+        BatchSize * NumGPUs * NumEvaluationWorkersPerGPU * 64,
+        ECache != nullptr ? ShareAtSize : 0);
 }
 
 void Manager::setupFeedQueue() {

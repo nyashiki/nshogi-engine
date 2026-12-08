@@ -9,14 +9,23 @@
 
 #include <gtest/gtest.h>
 
+#include "../allocator/default.h"
+#include "../contextmanager.h"
 #include "../mcts/evalcache.h"
+#include "../mcts/feedworker.h"
+
+#include <nshogi/core/movegenerator.h>
+#include <nshogi/core/statebuilder.h>
+#include <nshogi/io/sfen.h>
 
 #include <algorithm>
 #include <atomic>
 #include <barrier>
 #include <cstring>
+#include <memory>
 #include <random>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -99,11 +108,8 @@ TEST(EvalCache, MissReturnsFalse) {
     }
 }
 
-// Overfill a small cache so that every bucket evicts and compacts many
-// times, and check that whatever remains loadable is exactly what was
-// stored for that hash. This exercises the variable-length payload
-// packing: an eviction or compaction bug shows up as a corrupted
-// neighbor entry.
+// Repeatedly replace variable-length policies in a small cache. Surviving
+// entries must still contain exactly the bytes written for their hash.
 TEST(EvalCache, EvictionAndCompactionKeepEntriesIntact) {
     std::mt19937_64 Rng(20260725);
     EvalCache Cache(1);
@@ -164,6 +170,106 @@ TEST(EvalCache, DuplicateKeepsOriginalPayload) {
     EXPECT_EQ(EI.WinRate, 0.75f);
     EXPECT_EQ(EI.DrawRate, 0.125f);
     EXPECT_EQ(std::memcmp(EI.Policy.data(), Original, sizeof(Original)), 0);
+}
+
+TEST(EvalCache, SameBucketAndLowKeyRequireTheFullHash) {
+    EvalCache Cache(1);
+    EvalCache::EvalInfo EI;
+    constexpr uint64_t Low = 0x12345678;
+    // These keys share both their probe and their bucket. A lookup must
+    // continue past occupied ways with a different high half.
+    for (uint64_t High = 0; High < 8; ++High) {
+        const float Policy[] = {(float)High, (float)High + 0.5f};
+        ASSERT_TRUE(Cache.store((High << 32) | Low, 2, Policy, 0.75f, 0.125f));
+    }
+    for (uint64_t High = 0; High < 8; ++High) {
+        ASSERT_TRUE(Cache.load((High << 32) | Low, &EI));
+        EXPECT_EQ(EI.Policy[0], (float)High);
+        EXPECT_EQ(EI.Policy[1], (float)High + 0.5f);
+    }
+    EXPECT_FALSE(Cache.load((8ULL << 32) | Low, &EI));
+    EXPECT_FALSE(Cache.load((3ULL << 32) | (Low + 1), &EI));
+}
+
+TEST(EvalCache, FullBucketReusesAFittingBufferBeforeEvictingOtherWays) {
+    EvalCache Cache(0); // One bucket, 4 KiB including the index.
+    std::vector<float> Policy(180, 0.25f);
+    for (uint64_t H = 1; H <= 8; ++H) {
+        const uint16_t Moves = H == 1 ? 8 : H == 2 ? 180 : 118;
+        ASSERT_TRUE(Cache.store(H, Moves, Policy.data(), 0.5f, 0.25f));
+    }
+    const auto Used = Cache.getMemoryUsed();
+    ASSERT_TRUE(Cache.store(9, 160, Policy.data(), 0.75f, 0.125f));
+    EXPECT_EQ(Cache.getMemoryUsed(), Used);
+    EvalCache::EvalInfo EI;
+    for (uint64_t H = 1; H <= 9; ++H) {
+        EXPECT_EQ(Cache.load(H, &EI), H != 2);
+    }
+    EXPECT_EQ(EI.NumMoves, 160);
+    EXPECT_EQ(EI.WinRate, 0.75f);
+}
+
+TEST(EvalCache, FeedBatchStoresEachPolicyInLegalMoveOrder) {
+    using namespace nshogi;
+    using namespace nshogi::engine;
+    const auto FirstMoves = core::MoveGenerator::generateLegalMoves(
+        core::StateBuilder::getInitialState());
+    const auto SecondMoves = core::MoveGenerator::generateLegalMoves(
+        nshogi::io::sfen::StateBuilder::newState("startpos moves 7g7f 3c3d"));
+    const auto FirstCount = static_cast<uint32_t>(FirstMoves.size());
+    const auto SecondCount = static_cast<uint32_t>(SecondMoves.size());
+    ASSERT_NE(FirstCount, SecondCount);
+    allocator::DefaultAllocator Allocator;
+    mcts::Node First(nullptr), Second(nullptr);
+    First.expand(FirstMoves, &Allocator);
+    Second.expand(SecondMoves, &Allocator);
+    First.incrementVirtualLoss();
+    Second.incrementVirtualLoss();
+
+    auto Nodes = std::make_unique<mcts::Node*[]>(2);
+    auto Hashes = std::make_unique<uint64_t[]>(2);
+    auto Offsets = std::make_unique<uint32_t[]>(3);
+    auto Policy = std::make_unique<float[]>(FirstCount + SecondCount);
+    auto Win = std::make_unique<float[]>(2);
+    auto Draw = std::make_unique<float[]>(2);
+    Nodes[0] = &First;
+    Nodes[1] = &Second;
+    Hashes[0] = 1;
+    Hashes[1] = 2;
+    Offsets[1] = FirstCount;
+    Offsets[2] = FirstCount + SecondCount;
+    Policy[FirstCount - 1] = 4.0f;
+    Policy[FirstCount] = 8.0f;
+    Win[0] = 0.25f;
+    Win[1] = 0.75f;
+    Draw[1] = 0.125f;
+
+    ContextManager Context;
+    mcts::FeedQueue Queue;
+    EvalCache Cache(1);
+    mcts::FeedWorker Worker(Context.getContext(), &Queue, &Cache);
+    Queue.notifyEvaluationStarts();
+    Queue.add(std::make_unique<mcts::Batch>(
+        2, std::move(Nodes), std::move(Hashes), std::move(Offsets),
+        std::move(Policy), std::move(Win), std::move(Draw)));
+    EXPECT_TRUE(Worker.doTask());
+    EvalCache::EvalInfo EI;
+    for (const auto& [Hash, N] : {std::pair{1U, &First}, {2U, &Second}}) {
+        EXPECT_EQ(N->getVisitsAndVirtualLoss(), 1U);
+        const bool Hit = Cache.load(Hash, &EI);
+        EXPECT_TRUE(Hit);
+        if (Hit) {
+            const auto& Moves = Hash == 1 ? FirstMoves : SecondMoves;
+            EXPECT_EQ(EI.NumMoves, Moves.size());
+            EXPECT_EQ(EI.WinRate, N->getWinRatePredicted());
+            EXPECT_EQ(EI.DrawRate, N->getDrawRatePredicted());
+            const std::size_t Best = Hash == 1 ? FirstCount - 1U : 0U;
+            EXPECT_EQ(N->getEdge()[0].getMove(), core::Move16(Moves[Best]));
+            EXPECT_EQ(EI.Policy[Best], N->getEdge()[0].getProbability());
+            EXPECT_GT(EI.Policy[Best], EI.Policy[1]);
+        }
+        N->releaseEdges(&Allocator);
+    }
 }
 
 TEST(EvalCache, ConcurrentReadersKeepHits) {

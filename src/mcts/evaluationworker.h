@@ -28,6 +28,7 @@
 #include <nshogi/ml/common.h>
 #include <nshogi/ml/featurebitboard.h>
 #include <thread>
+#include <vector>
 
 namespace nshogi {
 namespace engine {
@@ -66,6 +67,9 @@ class EvaluationWorker : public worker::Worker {
     std::size_t GPUId_;
 
     std::size_t BatchCount;
+    bool BatchHasPending = false;
+    // Search threads can compare these features until finishBatch().
+    std::vector<global_config::FeatureType> PendingFeatures;
     core::Color* PendingSideToMoves;
     Node** PendingNodes;
     uint64_t* PendingHashes;

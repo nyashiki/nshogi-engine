@@ -37,6 +37,7 @@ void Statistics::reset() {
     NumOverMaxPly.store(0, std::memory_order_relaxed);
     NumFailedToAddEvaluationQueue.store(0, std::memory_order_relaxed);
     NumCacheHit.store(0, std::memory_order_relaxed);
+    NumPendingCacheHit.store(0, std::memory_order_relaxed);
 
     // Evaluation worker.
     EvaluationCount.store(0, std::memory_order_relaxed);
@@ -109,7 +110,11 @@ uint64_t Statistics::numFailedToAddEvaluationQueue() const {
 }
 
 uint64_t Statistics::numCacheHit() const {
-    return NumCacheHit.load(std::memory_order_relaxed);
+    return NumCacheHit.load(std::memory_order_relaxed) + numPendingCacheHit();
+}
+
+uint64_t Statistics::numPendingCacheHit() const {
+    return NumPendingCacheHit.load(std::memory_order_relaxed);
 }
 
 uint64_t Statistics::evaluationCount() const {
@@ -194,6 +199,10 @@ void Statistics::incrementNumFailedToAddEvaluationQueue() {
 
 void Statistics::incrementNumCacheHit() {
     NumCacheHit.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Statistics::addPendingCacheHits(std::size_t Count) {
+    NumPendingCacheHit.fetch_add(Count, std::memory_order_relaxed);
 }
 
 void Statistics::incrementEvaluationCount() {

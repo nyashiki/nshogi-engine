@@ -51,25 +51,25 @@ class EvalCache {
  private:
     static constexpr std::size_t NUM_WAYS = 8;
 
-    // Entries are packed in way order in a dynamically sized buffer. Only
-    // NumMoves[W] + 2 floats are stored for an occupied way; zero means empty.
-    // Readers share the bucket lock, while a writer can resize or free its
-    // buffer only after all readers have left. Keys alone are probed unlocked.
+    struct EntryHeader {
+        uint32_t KeyHigh;
+        uint32_t NumMoves;
+        float WinRate;
+        float DrawRate;
+    };
+
+    // A miss only probes the low key halves. On a possible hit, check both
+    // halves under the lock that protects the policy. Each way owns its
+    // buffer so replacing it never copies policies belonging to other keys.
     struct alignas(128) Bucket {
-        std::atomic<uint64_t> Key[NUM_WAYS];
-        uint16_t NumMoves[NUM_WAYS];
-        // Float offsets; UINT16_MAX asks offsetOf() to compute a wide offset.
-        uint16_t Offset[NUM_WAYS];
+        std::atomic<uint32_t> KeyLow[NUM_WAYS];
+        uint16_t Capacity[NUM_WAYS]; // In moves. Zero denotes an empty way.
         std::atomic<uint8_t> Recency[NUM_WAYS];
         // Bit 0 denotes the writer; the remaining bits count readers.
         std::atomic<uint32_t> Access;
-        std::unique_ptr<float[]> Data;
-        uint32_t Size;
-        uint32_t Capacity;
+        std::unique_ptr<std::byte[]> Data[NUM_WAYS];
 
-        bool isWriting() const {
-            return (Access.load(std::memory_order_relaxed) & 1U) != 0;
-        }
+        EntryHeader header(std::size_t Way) const;
 
         bool try_lock() {
             uint32_t Expected = 0;
@@ -99,21 +99,23 @@ class EvalCache {
         }
     };
 
-    static constexpr std::size_t entryFloats(uint16_t NumM) {
-        return NumM == 0 ? 0 : std::size_t{NumM} + 2;
+    static constexpr std::size_t entryBytes(uint16_t NumMoves) {
+        return sizeof(EntryHeader) + NumMoves * sizeof(float);
     }
 
-    static std::size_t allocationBytes(std::size_t NumFloats);
+    static std::size_t allocationBytes(uint16_t Capacity);
     static std::size_t computeMemoryLimit(std::size_t MemoryMB);
     static std::size_t computeNumBuckets(std::size_t MemoryBytes);
-    static std::size_t offsetOf(const Bucket*, std::size_t Way);
-    static void updateOffsets(Bucket*);
-    static std::size_t leastRecent(const Bucket*, std::size_t ExcludedWay);
-    static void erase(Bucket*, std::size_t Way);
+    static std::size_t leastRecent(const Bucket*, std::size_t ExcludedWay,
+                                   uint16_t MinCapacity = 1);
+    void erase(Bucket*, std::size_t Way);
+    bool prepareSlot(std::size_t BucketIndex, std::size_t& Slot,
+                     uint16_t NumMoves);
 
     std::size_t bucketIndex(uint64_t Hash) const;
     bool reserve(std::size_t Bytes);
-    bool reclaimAndReserve(std::size_t Bytes, std::size_t ExcludedBucket);
+    bool reclaimAndReserve(std::size_t Bytes, std::size_t BucketIndex,
+                           std::size_t Slot);
 
     static_assert(sizeof(Bucket) == 128,
                   "a bucket header must be exactly two cache lines");

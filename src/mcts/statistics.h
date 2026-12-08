@@ -38,7 +38,9 @@ class Statistics {
     uint64_t numCanDeclare() const;
     uint64_t numOverMaxPly() const;
     uint64_t numFailedToAddEvaluationQueue() const;
+    // Total reused evaluations, including requests that shared an in-flight one.
     uint64_t numCacheHit() const;
+    uint64_t numPendingCacheHit() const;
 
     uint64_t evaluationCount() const;
     uint64_t batchSizeAccumulated() const;
@@ -63,6 +65,7 @@ class Statistics {
     void incrementNumOverMaxPly();
     void incrementNumFailedToAddEvaluationQueue();
     void incrementNumCacheHit();
+    void addPendingCacheHits(std::size_t Count);
 
     void incrementEvaluationCount();
     void addBatchSizeAccumulated(uint64_t BatchSize);
@@ -92,6 +95,7 @@ class Statistics {
     alignas(CacheLineSize) std::atomic<uint64_t> NumOverMaxPly;
     alignas(CacheLineSize) std::atomic<uint64_t> NumFailedToAddEvaluationQueue;
     alignas(CacheLineSize) std::atomic<uint64_t> NumCacheHit;
+    alignas(CacheLineSize) std::atomic<uint64_t> NumPendingCacheHit;
 
     // Evaluation worker.
     alignas(CacheLineSize) std::atomic<uint64_t> EvaluationCount;

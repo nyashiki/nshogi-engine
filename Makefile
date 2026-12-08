@@ -93,6 +93,7 @@ TEST_SOURCES :=                   \
 	src/test/test_math.cc         \
 	src/test/test_allocator.cc    \
 	src/test/test_evalcache.cc    \
+	src/test/test_evaluationqueue.cc \
 	src/test/test_score.cc        \
 	src/test/test_node.cc         \
 	src/test/test_tree.cc         \

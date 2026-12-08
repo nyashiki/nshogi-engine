@@ -129,6 +129,8 @@ void USILogger::printStatistics(const mcts::Statistics& Statistics) const {
                 Statistics.numFailedToAddEvaluationQueue());
     std::printf("%-36s %" PRIu64 "\n",
                 "numCacheHit():", Statistics.numCacheHit());
+    std::printf("%-36s %" PRIu64 "\n",
+                "numPendingCacheHit():", Statistics.numPendingCacheHit());
 
     std::cout << "[EvaluationWorker]" << std::endl;
     std::printf("%-36s %" PRIu64 "\n",

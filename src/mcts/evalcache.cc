@@ -25,12 +25,12 @@ namespace nshogi {
 namespace engine {
 namespace mcts {
 
-std::size_t EvalCache::allocationBytes(std::size_t NumFloats) {
-    if (NumFloats == 0) {
+std::size_t EvalCache::allocationBytes(uint16_t Capacity) {
+    if (Capacity == 0) {
         return 0;
     }
     constexpr std::size_t Alignment = alignof(std::max_align_t);
-    return ((NumFloats * sizeof(float) + Alignment - 1) & ~(Alignment - 1)) +
+    return ((entryBytes(Capacity) + Alignment - 1) & ~(Alignment - 1)) +
            2 * sizeof(std::size_t);
 }
 
@@ -100,32 +100,18 @@ std::size_t EvalCache::bucketIndex(uint64_t Hash) const {
     return (std::size_t)(((Hash >> 32) * (uint64_t)NumBuckets) >> 32);
 }
 
-std::size_t EvalCache::offsetOf(const Bucket* B, std::size_t Way) {
-    if (B->Offset[Way] != UINT16_MAX) {
-        return B->Offset[Way];
-    }
-    // Very large policies can exceed a compact offset. Falling back keeps
-    // the header small without imposing a limit on the number of moves.
-    std::size_t Offset = 0;
-    for (std::size_t I = 0; I < Way; ++I) {
-        Offset += entryFloats(B->NumMoves[I]);
-    }
-    return Offset;
+EvalCache::EntryHeader EvalCache::Bucket::header(std::size_t Way) const {
+    EntryHeader Header;
+    std::memcpy(&Header, Data[Way].get(), sizeof(Header));
+    return Header;
 }
 
-void EvalCache::updateOffsets(Bucket* B) {
-    std::size_t Offset = 0;
-    for (std::size_t W = 0; W < NUM_WAYS; ++W) {
-        B->Offset[W] = (uint16_t)std::min<std::size_t>(Offset, UINT16_MAX);
-        Offset += entryFloats(B->NumMoves[W]);
-    }
-}
-
-std::size_t EvalCache::leastRecent(const Bucket* B, std::size_t ExcludedWay) {
+std::size_t EvalCache::leastRecent(const Bucket* B, std::size_t ExcludedWay,
+                                   uint16_t MinCapacity) {
     std::size_t Victim = NUM_WAYS;
     uint8_t MinRecency = 0;
     for (std::size_t W = 0; W < NUM_WAYS; ++W) {
-        if (W == ExcludedWay || B->NumMoves[W] == 0) {
+        if (W == ExcludedWay || B->Capacity[W] < MinCapacity) {
             continue;
         }
         const uint8_t R = B->Recency[W].load(std::memory_order_relaxed);
@@ -138,13 +124,11 @@ std::size_t EvalCache::leastRecent(const Bucket* B, std::size_t ExcludedWay) {
 }
 
 void EvalCache::erase(Bucket* B, std::size_t Way) {
-    const std::size_t Offset = offsetOf(B, Way);
-    const std::size_t Size = entryFloats(B->NumMoves[Way]);
-    std::memmove(B->Data.get() + Offset, B->Data.get() + Offset + Size,
-                 (B->Size - Offset - Size) * sizeof(float));
-    B->Size -= (uint32_t)Size;
-    B->NumMoves[Way] = 0;
-    updateOffsets(B);
+    const std::size_t Bytes = allocationBytes(B->Capacity[Way]);
+    B->Data[Way].reset();
+    B->Capacity[Way] = 0;
+    B->KeyLow[Way].store(0, std::memory_order_relaxed);
+    PayloadBytes.fetch_sub(Bytes, std::memory_order_relaxed);
 }
 
 bool EvalCache::reserve(std::size_t Bytes) {
@@ -159,47 +143,85 @@ bool EvalCache::reserve(std::size_t Bytes) {
     return false;
 }
 
-bool EvalCache::reclaimAndReserve(std::size_t Bytes,
-                                  std::size_t ExcludedBucket) {
-    if (reserve(Bytes)) {
+bool EvalCache::reclaimAndReserve(std::size_t Bytes, std::size_t BIdx,
+                                  std::size_t Slot) {
+    const auto Reclaim = [&](Bucket* B, std::size_t ExcludedWay) {
+        for (auto Victim = leastRecent(B, ExcludedWay); Victim != NUM_WAYS;
+             Victim = leastRecent(B, ExcludedWay)) {
+            erase(B, Victim);
+            if (reserve(Bytes)) {
+                return true;
+            }
+        }
+        return false;
+    };
+    if (reserve(Bytes) || Reclaim(&Buckets[BIdx], Slot)) {
         return true;
     }
-    // Used only when a new entry cannot fit even after local evictions.
-    // An oversized entry can borrow space from other buckets; there is no
-    // fixed per-bucket payload limit. Never wait on another bucket's readers.
+    // There is no fixed per-bucket payload limit. Try other buckets
+    // without waiting for their readers or writers.
     for (std::size_t I = 0; I < NumBuckets; ++I) {
         const std::size_t Idx =
             EvictionCursor.fetch_add(1, std::memory_order_relaxed) % NumBuckets;
-        if (Idx == ExcludedBucket) {
+        if (Idx == BIdx) {
             continue;
         }
         Bucket* B = &Buckets[Idx];
         std::unique_lock Guard(*B, std::try_to_lock);
-        if (!Guard.owns_lock() || B->Capacity == 0) {
-            continue;
-        }
-        const std::size_t ReleasedBytes = allocationBytes(B->Capacity);
-        B->Data.reset();
-        B->Capacity = B->Size = 0;
-        for (std::size_t W = 0; W < NUM_WAYS; ++W) {
-            B->NumMoves[W] = 0;
-            B->Offset[W] = 0;
-        }
-        PayloadBytes.fetch_sub(ReleasedBytes, std::memory_order_relaxed);
-        if (reserve(Bytes)) {
+        if (Guard.owns_lock() && Reclaim(B, NUM_WAYS)) {
             return true;
         }
     }
     return false;
 }
 
+bool EvalCache::prepareSlot(std::size_t BIdx, std::size_t& Slot,
+                            uint16_t NumMoves) {
+    Bucket* B = &Buckets[BIdx];
+    const uint16_t OldCapacity = B->Capacity[Slot];
+    const std::size_t OldBytes = allocationBytes(OldCapacity);
+    const std::size_t NewBytes = allocationBytes(NumMoves);
+    // Keep small variations in policy width in place. Reclaim larger gaps
+    // so a stream of short policies can still populate a full cache.
+    if (NumMoves <= OldCapacity &&
+        OldBytes - NewBytes <= 2 * alignof(std::max_align_t)) {
+        return true;
+    }
+
+    if (NewBytes > OldBytes && !reserve(NewBytes - OldBytes)) {
+        // A full table may already have a way wide enough. Reuse the
+        // oldest such way before evicting any extra entries.
+        const auto Fitting = leastRecent(B, Slot, NumMoves);
+        if (Fitting != NUM_WAYS) {
+            Slot = Fitting;
+            return true;
+        }
+        if (!reclaimAndReserve(NewBytes - OldBytes, BIdx, Slot)) {
+            return false;
+        }
+    }
+
+    std::unique_ptr<std::byte[]> Data(
+        new (std::nothrow) std::byte[entryBytes(NumMoves)]);
+    if (!Data) {
+        if (NewBytes > OldBytes) {
+            PayloadBytes.fetch_sub(NewBytes - OldBytes,
+                                   std::memory_order_relaxed);
+        }
+        // A failed attempt to shed excess capacity can use the old buffer.
+        return NumMoves <= OldCapacity;
+    }
+    B->Data[Slot] = std::move(Data);
+    B->Capacity[Slot] = NumMoves;
+    if (OldBytes > NewBytes) {
+        PayloadBytes.fetch_sub(OldBytes - NewBytes, std::memory_order_relaxed);
+    }
+    return true;
+}
+
 bool EvalCache::store(uint64_t Hash, uint16_t NumM, const float* P, float WR,
                       float D) {
-    if (NumM == 0) {
-        return false;
-    }
-    const std::size_t NewSize = entryFloats(NumM);
-    if (allocationBytes(NewSize) > PayloadLimit) {
+    if (NumM == 0 || allocationBytes(NumM) > PayloadLimit) {
         return false;
     }
     const std::size_t BIdx = bucketIndex(Hash);
@@ -209,99 +231,33 @@ bool EvalCache::store(uint64_t Hash, uint16_t NumM, const float* P, float WR,
         return false;
     }
 
+    const auto KeyLow = static_cast<uint32_t>(Hash);
+    const auto KeyHigh = static_cast<uint32_t>(Hash >> 32);
     std::size_t Slot = NUM_WAYS;
     for (std::size_t W = 0; W < NUM_WAYS; ++W) {
-        if (B->NumMoves[W] == NumM &&
-            B->Key[W].load(std::memory_order_relaxed) == Hash) {
-            B->Recency[W].store(255, std::memory_order_relaxed);
-            return true;
-        }
-        if (B->NumMoves[W] == 0 && Slot == NUM_WAYS) {
-            Slot = W;
+        if (B->Capacity[W] == 0) {
+            if (Slot == NUM_WAYS) {
+                Slot = W;
+            }
+        } else if (B->KeyLow[W].load(std::memory_order_relaxed) == KeyLow) {
+            const auto Header = B->header(W);
+            if (Header.KeyHigh == KeyHigh && Header.NumMoves == NumM) {
+                B->Recency[W].store(255, std::memory_order_relaxed);
+                return true;
+            }
         }
     }
     if (Slot == NUM_WAYS) {
         Slot = leastRecent(B, NUM_WAYS);
     }
-
-    const std::size_t OldBytes = allocationBytes(B->Capacity);
-    std::size_t Need;
-    std::size_t NewCapacity;
-    std::size_t NewBytes;
-    while (true) {
-        Need = B->Size - entryFloats(B->NumMoves[Slot]) + NewSize;
-        NewCapacity = B->Capacity;
-        if (Need > B->Capacity) {
-            // Amortize growth without doubling a bucket's retained memory.
-            NewCapacity = B->Capacity == 0 ? Need : Need + Need / 4;
-        } else if (Need < B->Capacity / 2) {
-            // A rare large policy must not permanently inflate the bucket.
-            NewCapacity = Need + Need / 4;
-        }
-        NewBytes = allocationBytes(NewCapacity);
-        if (NewBytes <= OldBytes || reserve(NewBytes - OldBytes)) {
-            break;
-        }
-        // Under pressure, try an exact fit before discarding entries.
-        NewCapacity = Need;
-        NewBytes = allocationBytes(NewCapacity);
-        if (NewBytes <= OldBytes || reserve(NewBytes - OldBytes)) {
-            break;
-        }
-        const std::size_t Victim = leastRecent(B, Slot);
-        if (Victim != NUM_WAYS) {
-            erase(B, Victim);
-            continue;
-        }
-        if (!reclaimAndReserve(NewBytes - OldBytes, BIdx)) {
-            return false;
-        }
-        break;
+    if (!prepareSlot(BIdx, Slot, NumM)) {
+        return false;
     }
-
-    const std::size_t Offset = offsetOf(B, Slot);
-    const std::size_t OldSize = entryFloats(B->NumMoves[Slot]);
-    const std::size_t Tail = B->Size - Offset - OldSize;
-    std::unique_ptr<float[]> NewData;
-    float* Data = B->Data.get();
-    if (NewCapacity != B->Capacity) {
-        NewData.reset(new (std::nothrow) float[NewCapacity]);
-        if (NewData == nullptr) {
-            if (NewBytes > OldBytes) {
-                PayloadBytes.fetch_sub(NewBytes - OldBytes,
-                                       std::memory_order_relaxed);
-            }
-            return false;
-        }
-        Data = NewData.get();
-        if (Offset != 0) {
-            std::memcpy(Data, B->Data.get(), Offset * sizeof(float));
-        }
-        if (Tail != 0) {
-            std::memcpy(Data + Offset + NewSize,
-                        B->Data.get() + Offset + OldSize, Tail * sizeof(float));
-        }
-    } else if (Tail != 0 && NewSize != OldSize) {
-        std::memmove(Data + Offset + NewSize, Data + Offset + OldSize,
-                     Tail * sizeof(float));
-    }
-    Data[Offset] = WR;
-    Data[Offset + 1] = D;
-    std::memcpy(Data + Offset + 2, P, sizeof(float) * NumM);
-    if (NewData != nullptr) {
-        B->Data = std::move(NewData);
-        B->Capacity = (uint32_t)NewCapacity;
-        if (OldBytes > NewBytes) {
-            PayloadBytes.fetch_sub(OldBytes - NewBytes,
-                                   std::memory_order_relaxed);
-        }
-    }
-    B->Size = (uint32_t)Need;
-    B->NumMoves[Slot] = NumM;
-    if (NewSize != OldSize) {
-        updateOffsets(B);
-    }
-    B->Key[Slot].store(Hash, std::memory_order_relaxed);
+    const EntryHeader Header{KeyHigh, NumM, WR, D};
+    auto* Data = B->Data[Slot].get();
+    std::memcpy(Data, &Header, sizeof(Header));
+    std::memcpy(Data + sizeof(Header), P, sizeof(float) * NumM);
+    B->KeyLow[Slot].store(KeyLow, std::memory_order_relaxed);
     for (std::size_t W = 0; W < NUM_WAYS; ++W) {
         if (W == Slot) {
             B->Recency[W].store(255, std::memory_order_relaxed);
@@ -315,21 +271,24 @@ bool EvalCache::store(uint64_t Hash, uint16_t NumM, const float* P, float WR,
 
 bool EvalCache::load(uint64_t Hash, EvalInfo* EI) {
     Bucket* B = &Buckets[bucketIndex(Hash)];
-    if (B->isWriting()) {
-        return false;
-    }
+    const auto KeyLow = static_cast<uint32_t>(Hash);
     for (std::size_t W = 0; W < NUM_WAYS; ++W) {
-        if (B->Key[W].load(std::memory_order_relaxed) != Hash) {
+        if (B->KeyLow[W].load(std::memory_order_relaxed) != KeyLow) {
             continue;
         }
         std::shared_lock Guard(*B, std::try_to_lock);
         if (!Guard.owns_lock()) {
             return false;
         }
-        const uint16_t NumM = B->NumMoves[W];
-        if (NumM == 0 || B->Key[W].load(std::memory_order_relaxed) != Hash) {
+        if (B->Capacity[W] == 0 ||
+            B->KeyLow[W].load(std::memory_order_relaxed) != KeyLow) {
             continue;
         }
+        const auto Header = B->header(W);
+        if (Header.KeyHigh != static_cast<uint32_t>(Hash >> 32)) {
+            continue;
+        }
+        const auto NumM = static_cast<uint16_t>(Header.NumMoves);
         try {
             if (EI->Policy.size() < NumM) {
                 EI->Policy.resize(NumM);
@@ -337,11 +296,11 @@ bool EvalCache::load(uint64_t Hash, EvalInfo* EI) {
         } catch (const std::bad_alloc&) {
             return false;
         }
-        const float* Data = B->Data.get() + offsetOf(B, W);
         EI->NumMoves = NumM;
-        EI->WinRate = Data[0];
-        EI->DrawRate = Data[1];
-        std::memcpy(EI->Policy.data(), Data + 2, sizeof(float) * NumM);
+        EI->WinRate = Header.WinRate;
+        EI->DrawRate = Header.DrawRate;
+        std::memcpy(EI->Policy.data(), B->Data[W].get() + sizeof(EntryHeader),
+                    sizeof(float) * NumM);
         B->Recency[W].store(255, std::memory_order_relaxed);
         return true;
     }
