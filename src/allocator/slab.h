@@ -17,6 +17,7 @@
 #include <atomic>
 #include <memory>
 #include <mutex>
+#include <utility>
 #include <vector>
 
 #include <cassert>
@@ -47,15 +48,15 @@ namespace allocator {
 // intra-slab free-list link in its own first bytes.
 //
 // Concurrency is sharded: each thread is assigned a home shard with
-// its own lock and partial-slab lists, so threads working on
-// different shards never contend (the same idea that lets glibc's
-// per-thread arenas scale). A slab is owned by the shard that took it
+// its own lock and partial-slab lists, so ordinary allocations from
+// different home shards' partial lists take independent locks. A
+// slab is owned by the shard that took it
 // from the empty pool, and free() locks the owner's shard, so a
 // cross-thread free only contends with that one shard. The shared
 // empty pool is touched once per slab lifetime, not per object. Only
-// when the pool is exhausted does malloc() fall back to serving from
-// another shard's partial slab, so sharding costs no capacity at the
-// point where capacity matters.
+// when the pool is exhausted does malloc() search the shards for the
+// smallest available slot that fits. Free and usage accounting always
+// use the owning slab's stride, including for an oversized slot.
 //
 // Requests larger than MaxClassBytes (far above the largest possible
 // Edge array) are not served and return nullptr.
@@ -117,13 +118,12 @@ class SlabAllocator : public Allocator {
     }
 
     void* malloc(std::size_t Size_) override {
-        const std::size_t ClassIndex = getClassIndex(Size_);
-        if (ClassIndex >= NumClasses) {
+        if (Size_ > MaxClassBytes) {
             return nullptr;
         }
 
+        const std::size_t ClassIndex = getClassIndex(Size_);
         const std::size_t Stride = ClassIndex * Alignment;
-        const uint32_t ObjectsPerSlab = (uint32_t)(SlabSize / Stride);
         // Popular small classes are sharded by thread for
         // scalability. Large classes hold few objects per slab, so
         // per-thread slabs would multiply half-empty slabs across
@@ -152,23 +152,36 @@ class SlabAllocator : public Allocator {
                 }
             }
             if (S != InvalidIndex) {
-                return takeObject(Home, S, ClassIndex, Stride, ObjectsPerSlab);
+                return takeObject(Home, S, ClassIndex);
             }
         }
 
-        // Near-full slow path: the pool is exhausted and the home
-        // shard has no partial slab of this class. Serve from any
-        // shard that still has one, so sharding strands no capacity.
-        // One lock is held at a time, so the scan cannot deadlock.
+        // Keep the best donor locked until we take its slot or find a
+        // smaller one. At most two shard locks are held, in ascending order.
+        std::size_t BestClass = NumClasses;
+        std::size_t BestShard = 0;
+        std::unique_lock<LockT> BestLock;
         for (std::size_t V = 0; V < ShardCount; ++V) {
-            std::lock_guard<LockT> Lk(Shards[V].Lock);
-            const uint32_t S = Shards[V].PartialHead[ClassIndex];
-            if (S != InvalidIndex) {
-                return takeObject(V, S, ClassIndex, Stride, ObjectsPerSlab);
+            std::unique_lock<LockT> Lk(Shards[V].Lock);
+            for (std::size_t C = ClassIndex; C < BestClass; ++C) {
+                const uint32_t S = Shards[V].PartialHead[C];
+                if (S != InvalidIndex) {
+                    if (C == ClassIndex) {
+                        return takeObject(V, S, C);
+                    }
+                    BestClass = C;
+                    BestShard = V;
+                    BestLock = std::move(Lk);
+                    break;
+                }
             }
         }
 
-        return nullptr;
+        if (!BestLock) {
+            return nullptr;
+        }
+        return takeObject(BestShard, Shards[BestShard].PartialHead[BestClass],
+                          BestClass);
     }
 
     void free(void* Ptr) override {
@@ -220,6 +233,11 @@ class SlabAllocator : public Allocator {
             Sl.ClassIndex = 0;
             pushEmptySlab(S);
         }
+
+        // Only the owner shard's lock can update this counter.
+        auto& Releases = Shards[Owner].Releases;
+        Releases.store(Releases.load(std::memory_order_relaxed) + 1,
+                       std::memory_order_release);
     }
 
     std::size_t getTotal() const override {
@@ -262,6 +280,14 @@ class SlabAllocator : public Allocator {
         return getTotal() - getUsed();
     }
 
+    std::size_t getAvailabilityVersion() const override {
+        std::size_t Sum = 0;
+        for (std::size_t W = 0; W < ShardCount; ++W) {
+            Sum += Shards[W].Releases.load(std::memory_order_acquire);
+        }
+        return Sum;
+    }
+
     bool isAllBlockFree() const {
         for (std::size_t S = 0; S < NumSlabs; ++S) {
             if (Slabs[S].LiveCount != 0) {
@@ -300,10 +326,11 @@ class SlabAllocator : public Allocator {
                   "every slab must hold at least four objects");
 
     // Per-shard state on its own cache lines: lock, partial-slab list
-    // heads, and the used-bytes counter for slabs this shard owns.
+    // heads, usage and reclamation counters for slabs this shard owns.
     struct alignas(128) Shard {
         LockT Lock;
         std::atomic<uint64_t> Used;
+        std::atomic<std::size_t> Releases;
         uint32_t PartialHead[NumClasses];
     };
 
@@ -326,6 +353,7 @@ class SlabAllocator : public Allocator {
                 Shards[W].PartialHead[I] = InvalidIndex;
             }
             Shards[W].Used.store(0, std::memory_order_relaxed);
+            Shards[W].Releases.store(0, std::memory_order_relaxed);
         }
     }
 
@@ -336,8 +364,10 @@ class SlabAllocator : public Allocator {
 
     // Pop one object from slab S. The caller holds the lock of the
     // shard that owns S, and S has a free object.
-    void* takeObject(std::size_t ShardIndex, uint32_t S, std::size_t ClassIndex,
-                     std::size_t Stride, uint32_t ObjectsPerSlab) {
+    void* takeObject(std::size_t ShardIndex, uint32_t S,
+                     std::size_t ClassIndex) {
+        const std::size_t Stride = ClassIndex * Alignment;
+        const uint32_t ObjectsPerSlab = (uint32_t)(SlabSize / Stride);
         Slab& Sl = Slabs[S];
         assert(Sl.ClassIndex == ClassIndex);
         assert(Sl.Owner == ShardIndex);

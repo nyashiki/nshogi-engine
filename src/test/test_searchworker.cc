@@ -8,6 +8,7 @@
 //
 
 #include "../allocator/default.h"
+#include "../allocator/slab.h"
 #include "../contextmanager.h"
 #include "../mcts/searchworker.h"
 #include "../mcts/tree.h"
@@ -23,6 +24,7 @@
 #include <cmath>
 #include <functional>
 #include <future>
+#include <initializer_list>
 #include <limits>
 #include <thread>
 #include <utility>
@@ -50,6 +52,7 @@ class FailOnceAllocator : public allocator::DefaultAllocator {
 
 class SelectionProbe : public mcts::SearchWorker {
  public:
+    using SearchWorker::SearchWorker;
     SelectionProbe(allocator::Allocator* Allocator, mcts::Statistics* Stat,
                    bool CheckmateSearchEnabled = false,
                    mcts::EvaluationQueue* Queue = nullptr)
@@ -60,6 +63,7 @@ class SelectionProbe : public mcts::SearchWorker {
     using SearchWorker::collectOneLeaf;
     using SearchWorker::computeUCBMaxEdge;
     using SearchWorker::doTask;
+    using SearchWorker::edgeMemoryExhausted;
 
     const core::State& state() const {
         return *State;
@@ -891,6 +895,182 @@ TEST_F(UCBSelection, ParentReservationsDoNotHideAnAvailableEdge) {
         Root->decrementVirtualLoss();
     }
     EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 1U);
+}
+
+class SlabExpansion : public testing::Test {
+ protected:
+    allocator::DefaultAllocator Nodes;
+    allocator::SlabAllocator<> Edges;
+    mcts::GarbageCollector GC{1, &Nodes, &Edges};
+    mcts::Tree Tree{&GC, &Nodes, nullptr};
+    mcts::Statistics Stat;
+    mcts::EvaluationQueue Queue{8};
+    SelectionProbe Worker{false, &Nodes, &Edges, &Queue, nullptr, &Stat};
+    mcts::Node* Root = nullptr;
+    core::StateConfig Config;
+
+    void start(const core::State& State, std::size_t Slabs,
+               std::initializer_list<std::pair<const char*, float>> Priors) {
+        Edges.setNumShards(1);
+        Edges.resize(Slabs * 65536);
+        Root = Tree.updateRoot(State, false);
+        const auto Moves = core::MoveGenerator::generateLegalMoves(State);
+        ASSERT_GT(Root->expand(Moves, &Edges), 0);
+        std::vector<float> Policy(Moves.size(), 0.0f);
+        for (const auto& [Move, Prior] : Priors) {
+            const auto M = io::sfen::sfenToMove32(State.getPosition(), Move);
+            const auto* It = std::find(Moves.begin(), Moves.end(), M);
+            ASSERT_NE(It, Moves.end());
+            Policy[(std::size_t)(It - Moves.begin())] = Prior;
+        }
+        Root->setEvaluation(Policy.data(), 0.5f, 0.0f);
+        Root->sort();
+        Root->updateAncestors<false>(0.5f, 0.0f);
+        Worker.updateRoot(State, Config, Root);
+        Queue.open();
+    }
+
+    void feed(mcts::Node* Expected) {
+        const auto Leaves = std::get<1>(Queue.get(1));
+        ASSERT_EQ(Leaves.size(), 1U);
+        ASSERT_EQ(Leaves.front(), Expected);
+        ASSERT_NE(Expected, nullptr);
+        ASSERT_GT(Expected->getNumChildren(), 0);
+        std::vector<float> Policy(Expected->getNumChildren(),
+                                  1.0f / Expected->getNumChildren());
+        Expected->setEvaluation(Policy.data(), 0.5f, 0.0f);
+        Expected->sort();
+        Expected->updateAncestors(0.5f, 0.0f);
+    }
+};
+
+TEST_F(SlabExpansion, PreferredMoveUsesAnAvailableLargerSlot) {
+    const auto State = io::sfen::StateBuilder::newState(
+        "startpos moves 2g2f 3c3d 7g7f 4c4d 3i4h 9c9d 5i6h");
+    start(State, 2, {{"1c1d", 0.51f}, {"4d4e", 0.49f}});
+    ASSERT_EQ(Root->getNumChildren(), 34);
+    void* Pin = Edges.malloc(sizeof(mcts::Edge));
+    ASSERT_NE(Pin, nullptr);
+    EXPECT_EQ(Edges.getUsed(), 560U);
+
+    Worker.doTask();
+    auto* Top = Root->getEdge()[0].getTarget();
+    ASSERT_NE(Top, nullptr);
+    ASSERT_EQ(Top->getNumChildren(), 33);
+    ASSERT_NO_FATAL_FAILURE(feed(Top));
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 2U);
+    EXPECT_EQ(Stat.numFailedToAllocateEdge(), 0U);
+    EXPECT_EQ(Root->getEdge()[1].getTarget(), nullptr);
+    Edges.free(Pin);
+}
+
+TEST_F(SlabExpansion, TriesOtherMovesAndReturnsToThePreferredMove) {
+    const auto State = io::sfen::StateBuilder::newState("startpos moves 7g7f");
+    start(State, 3, {{"3c3d", 0.7f}, {"1c1d", 0.2f}, {"4c4d", 0.1f}});
+    void* Slot35 = Edges.malloc(35 * sizeof(mcts::Edge));
+    void* Pin = Edges.malloc(sizeof(mcts::Edge));
+    ASSERT_NE(Slot35, nullptr);
+    ASSERT_NE(Pin, nullptr);
+    // The first two moves need 37 and 36 edges. Only the third fits.
+    Worker.doTask();
+    Worker.doTask();
+    ASSERT_EQ(Stat.numFailedToAllocateEdge(), 2U);
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 1U);
+    EXPECT_EQ(Queue.count(), 0U);
+    Worker.doTask();
+    ASSERT_NO_FATAL_FAILURE(feed(Root->getEdge()[2].getTarget()));
+    EXPECT_EQ(Root->getPlyToTerminalSolved(), 0);
+
+    Edges.free(Pin);
+    Worker.doTask();
+    auto* Top = Root->getEdge()[0].getTarget();
+    ASSERT_NE(Top, nullptr);
+    ASSERT_EQ(Top->getNumChildren(), 37);
+    ASSERT_NO_FATAL_FAILURE(feed(Top));
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 3U);
+    EXPECT_EQ(Stat.numFailedToAllocateEdge(), 2U);
+    Edges.free(Slot35);
+}
+
+TEST_F(SlabExpansion, FullyBlockedSubtreeLeavesOtherRootMovesAvailable) {
+    const auto State = core::StateBuilder::getInitialState();
+    start(State, 1, {{"7g7f", 0.9f}, {"2g2f", 0.1f}});
+    Worker.doTask();
+    auto* First = Root->getEdge()[0].getTarget();
+    ASSERT_NO_FATAL_FAILURE(feed(First));
+    // Every reply to 7g7f needs 35-37 slots one ply later. The root and
+    // 2g2f need 30, the only available class.
+    for (unsigned I = 0; I < 40 && Queue.count() == 0; ++I) {
+        Worker.doTask();
+    }
+    ASSERT_EQ(Stat.numFailedToAllocateEdge(), First->getNumChildren());
+    ASSERT_NO_FATAL_FAILURE(feed(Root->getEdge()[1].getTarget()));
+    EXPECT_EQ(First->getVisitsAndVirtualLoss(), 1U);
+    EXPECT_EQ(First->getPlyToTerminalSolved(), 0);
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 3U);
+    EXPECT_EQ(Root->getPlyToTerminalSolved(), 0);
+}
+
+TEST_F(SlabExpansion, ExhaustionStopsANodeLimitedSearchAndReclaimedSpaceWorks) {
+    const auto State = io::sfen::StateBuilder::newState("startpos moves 7g7f");
+    start(State, 3, {{"3c3d", 1.0f}});
+    void* Small = Edges.malloc(sizeof(mcts::Edge));
+    void* Pin = Edges.malloc(2 * sizeof(mcts::Edge));
+    ASSERT_NE(Small, nullptr);
+    ASSERT_NE(Pin, nullptr);
+    ContextManager Context;
+    auto Logger = std::make_shared<PVRecordingLogger>();
+    std::promise<void> Stopped;
+    mcts::SearchWorkerMaster Master(
+        Context.getContext(), false, &Nodes, &Edges, &Queue, nullptr, &Stat,
+        [&]() {
+            Master.stop();
+            Stopped.set_value();
+        },
+        Logger);
+    Master.updateRoot(State, Config, Root);
+    Limit Lim;
+    Lim.NumNodes = 100;
+    Master.setLimit(Lim);
+    Master.start();
+    const auto Status = Stopped.get_future().wait_for(std::chrono::seconds(3));
+    if (Status != std::future_status::ready) {
+        Master.issueStop();
+    }
+    Master.await();
+    ASSERT_EQ(Status, std::future_status::ready);
+    EXPECT_EQ(Stat.numFailedToAllocateEdge(), 2U * Root->getNumChildren());
+    EXPECT_EQ(Root->getPlyToTerminalSolved(), 0);
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 1U);
+    EXPECT_EQ(Queue.count(), 0U);
+
+    // A reservation held by another worker must delay the stop.
+    Worker.doTask();
+    Root->incrementVirtualLoss();
+    for (unsigned I = 0; I < 100; ++I) {
+        Worker.doTask();
+    }
+    EXPECT_FALSE(Worker.edgeMemoryExhausted());
+    Root->decrementVirtualLoss();
+    ASSERT_TRUE(Worker.edgeMemoryExhausted());
+    // A GC free can return an entire slab without changing total usage.
+    const auto Used = Edges.getUsed();
+    std::array<void*, 2> Replacements{};
+    std::thread Collector([&]() {
+        Edges.free(Pin);
+        for (auto& P : Replacements) {
+            P = Edges.malloc(sizeof(mcts::Edge));
+        }
+    });
+    Collector.join();
+    EXPECT_EQ(Edges.getUsed(), Used);
+    Worker.doTask();
+    ASSERT_NO_FATAL_FAILURE(feed(Root->getEdge()[0].getTarget()));
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 2U);
+    for (auto* P : Replacements) {
+        Edges.free(P);
+    }
+    Edges.free(Small);
 }
 
 } // namespace

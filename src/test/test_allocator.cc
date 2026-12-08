@@ -12,8 +12,14 @@
 #include "../allocator/fixed_allocator.h"
 #include "../allocator/slab.h"
 
+#include <algorithm>
+#include <array>
 #include <atomic>
+#include <barrier>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <thread>
 
@@ -200,6 +206,116 @@ TEST(SlabAllocator, EmptySlabRecyclingAcrossClasses) {
         ASSERT_TRUE(Allocator.isAllBlockFree());
         ASSERT_EQ(Allocator.getUsed(), 0ULL);
     }
+}
+
+TEST(SlabAllocator, BorrowsTheSmallestFittingSlotAcrossShards) {
+    nshogi::engine::allocator::SlabAllocator Allocator;
+    Allocator.setNumShards(2);
+    Allocator.resize(3 * 65536);
+    void* Small = Allocator.malloc(32);
+    void* Large = Allocator.malloc(80);
+    void* Medium = nullptr;
+    std::thread Other([&]() { Medium = Allocator.malloc(64); });
+    Other.join();
+    ASSERT_NE(Small, nullptr);
+    ASSERT_NE(Medium, nullptr);
+    ASSERT_NE(Large, nullptr);
+
+    void* Borrowed = Allocator.malloc(48);
+    ASSERT_NE(Borrowed, nullptr);
+    EXPECT_EQ(Allocator.getUsed(), 32U + 80U + 64U + 64U);
+    void* Exact = Allocator.malloc(64);
+    ASSERT_NE(Exact, nullptr);
+    EXPECT_EQ(Allocator.getUsed(), 32U + 80U + 3U * 64U);
+    EXPECT_EQ(Allocator.malloc(81), nullptr);
+    EXPECT_EQ(Allocator.malloc(std::numeric_limits<std::size_t>::max()),
+              nullptr);
+    std::thread Collector([&]() { Allocator.free(Borrowed); });
+    Collector.join();
+    EXPECT_EQ(Allocator.getUsed(), 32U + 80U + 2U * 64U);
+    Allocator.free(Exact);
+    Allocator.free(Medium);
+    Allocator.free(Large);
+    Allocator.free(Small);
+    EXPECT_TRUE(Allocator.isAllBlockFree());
+}
+
+TEST(SlabAllocator, BorrowedSlotsFillAndRecycleAtTheDonorStride) {
+    nshogi::engine::allocator::SlabAllocator Allocator;
+    Allocator.resize(65536);
+    constexpr std::size_t Stride = 16384;
+    auto* A = static_cast<uint8_t*>(Allocator.malloc(Stride));
+    auto* B = static_cast<uint8_t*>(Allocator.malloc(4000));
+    auto* C = static_cast<uint8_t*>(Allocator.malloc(8000));
+    auto* D = static_cast<uint8_t*>(Allocator.malloc(16000));
+    ASSERT_NE(A, nullptr);
+    const auto Base = reinterpret_cast<std::uintptr_t>(A);
+    EXPECT_EQ(Base + Stride, reinterpret_cast<std::uintptr_t>(B));
+    EXPECT_EQ(Base + 2 * Stride, reinterpret_cast<std::uintptr_t>(C));
+    EXPECT_EQ(Base + 3 * Stride, reinterpret_cast<std::uintptr_t>(D));
+    EXPECT_EQ(Allocator.getUsed(), Allocator.getTotal());
+    EXPECT_EQ(Allocator.malloc(16), nullptr);
+    Allocator.free(B);
+    EXPECT_EQ(Allocator.malloc(12000), B);
+    Allocator.free(D);
+    Allocator.free(B);
+    Allocator.free(C);
+    Allocator.free(A);
+    EXPECT_EQ(Allocator.getUsed(), 0U);
+    void* Rebound = Allocator.malloc(32);
+    ASSERT_NE(Rebound, nullptr);
+    EXPECT_EQ(Allocator.getUsed(), 32U);
+    Allocator.free(Rebound);
+    EXPECT_TRUE(Allocator.isAllBlockFree());
+}
+
+TEST(SlabAllocator, ConcurrentBorrowingAndCrossThreadFree) {
+    constexpr std::size_t NumThreads = 4;
+    constexpr std::size_t Slots = 4;
+    nshogi::engine::allocator::SlabAllocator Allocator;
+    Allocator.setNumShards(NumThreads);
+    Allocator.resize(NumThreads * 65536);
+    std::array<std::array<uint8_t*, Slots>, NumThreads> Blocks{};
+    std::barrier Sync((std::ptrdiff_t)NumThreads);
+    std::vector<std::thread> Threads;
+    for (std::size_t T = 0; T < NumThreads; ++T) {
+        Threads.emplace_back([&, T]() {
+            const std::size_t Stride = (T + 1) * 256;
+            const std::size_t Other = (T + 1) % NumThreads;
+            const std::size_t OtherBytes = (Other + 1) * 256 - 16;
+            void* Pin = Allocator.malloc(Stride);
+            EXPECT_NE(Pin, nullptr);
+            Sync.arrive_and_wait();
+            for (unsigned Round = 0; Round < 32; ++Round) {
+                for (std::size_t I = 0; I < Slots; ++I) {
+                    auto*& P = Blocks[T][I];
+                    P = static_cast<uint8_t*>(Allocator.malloc(Stride - 16));
+                    EXPECT_NE(P, nullptr);
+                    if (P) {
+                        std::memset(P, (int)(T * Slots + I), Stride - 16);
+                    }
+                }
+                Sync.arrive_and_wait();
+                for (std::size_t I = 0; I < Slots; ++I) {
+                    auto* P = Blocks[Other][I];
+                    if (P) {
+                        const auto Tag = (uint8_t)(Other * Slots + I);
+                        EXPECT_TRUE(std::all_of(P, P + OtherBytes, [Tag](auto B) {
+                            return B == Tag;
+                        }));
+                        Allocator.free(P);
+                    }
+                }
+                Sync.arrive_and_wait();
+            }
+            Allocator.free(Pin);
+        });
+    }
+    for (auto& T : Threads) {
+        T.join();
+    }
+    EXPECT_EQ(Allocator.getUsed(), 0U);
+    EXPECT_TRUE(Allocator.isAllBlockFree());
 }
 
 TEST(SlabAllocator, MultiThreadedChurn) {
