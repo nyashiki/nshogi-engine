@@ -64,7 +64,6 @@ class SelectionProbe : public mcts::SearchWorker {
     using SearchWorker::collectOneLeaf;
     using SearchWorker::computeUCBMaxEdge;
     using SearchWorker::doTask;
-    using SearchWorker::edgeMemoryExhausted;
 
     const core::State& state() const {
         return *State;
@@ -592,11 +591,16 @@ TEST_F(UCBSelection, AllocationFailureDoesNotHideLaterEvaluatedChild) {
         finishLeaf(LeafB, B.state());
     };
     EXPECT_EQ(Worker.collectOneLeaf(), nullptr);
+    EXPECT_EQ(Stat.numFailedToAllocateNode(), 1U);
+    EXPECT_TRUE(Stat.hasAllocationFailure());
+    EXPECT_EQ(B.collectOneLeaf(), nullptr);
     EXPECT_EQ(Root->getEdge()[0].getTarget(), nullptr);
     EXPECT_FALSE(Root->getEdge()[0].isExpanding());
     EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 2U);
     EXPECT_EQ(Root->getExpandedEnd(), 2);
 
+    EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[1]);
+    Stat.reset();
     Worker.updateRoot(Initial, Config, Root);
     EXPECT_EQ(Worker.select(Root), &Root->getEdge()[1]);
 }
@@ -744,6 +748,30 @@ class WorkerMateSearch : public UCBSelection {
         N->updateAncestors(0.5f, 0.0f);
     }
 };
+
+TEST_F(WorkerMateSearch, OnlyTheIllegalPawnInterpositionIsRemoved) {
+    auto State = io::sfen::StateBuilder::newState(
+        "4kr3/1sK3g2/3S2B2/4+b4/9/9/9/9/9 w Pr3g2s4n4l17p 1 moves R*4b");
+    auto* Root = Tree.updateRoot(State, false);
+    Solver.updateRoot(State, Config, Root);
+    Solver.doTask();
+
+    const auto Foul = io::sfen::sfenToMove32(State.getPosition(), "P*5b");
+    std::vector<core::Move16> Legal;
+    for (auto M : core::MoveGenerator::generateLegalMoves<false>(State)) {
+        if (M != Foul) {
+            Legal.emplace_back(M);
+        }
+    }
+    ASSERT_EQ(Legal.size(), 4U); // Both bishop captures, K-8a and P*6b.
+    ASSERT_EQ(Root->getNumChildren(), Legal.size());
+    for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
+        EXPECT_EQ(Root->getEdge()[I].getMove(), Legal[I]);
+    }
+    EXPECT_EQ(Solver.state().getHash(), State.getHash());
+    EXPECT_EQ(Solver.state().getPly(), State.getPly());
+    ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Root));
+}
 
 TEST_F(WorkerMateSearch, PendingRootAllowsSearchOfAnotherNode) {
     auto* Root = Tree.updateRoot(Initial, false);
@@ -1083,51 +1111,23 @@ TEST_F(SlabExpansion, PreferredMoveUsesAnAvailableLargerSlot) {
     Edges.free(Pin);
 }
 
-TEST_F(SlabExpansion, TriesOtherMovesAndReturnsToThePreferredMove) {
+TEST_F(SlabExpansion, PendingEvaluationFinishesAfterEdgeAllocationFails) {
     const auto State = io::sfen::StateBuilder::newState("startpos moves 7g7f");
-    start(State, 3, {{"3c3d", 0.7f}, {"1c1d", 0.2f}, {"4c4d", 0.1f}});
+    start(State, 2, {{"4c4d", 0.51f}, {"3c3d", 0.49f}});
     void* Slot35 = Edges.malloc(35 * sizeof(mcts::Edge));
-    void* Pin = Edges.malloc(sizeof(mcts::Edge));
     ASSERT_NE(Slot35, nullptr);
-    ASSERT_NE(Pin, nullptr);
-    // The first two moves need more than 35 edges. Only the third fits.
-    Worker.doTask();
-    Worker.doTask();
-    ASSERT_EQ(Stat.numFailedToAllocateEdge(), 2U);
-    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 1U);
-    EXPECT_EQ(Queue.count(), 0U);
-    Worker.doTask();
-    ASSERT_NO_FATAL_FAILURE(feed(Root->getEdge()[2].getTarget()));
-    EXPECT_EQ(Root->getPlyToTerminalSolved(), 0);
-
-    Edges.free(Pin);
-    Worker.doTask();
-    auto* Top = Root->getEdge()[0].getTarget();
-    ASSERT_NE(Top, nullptr);
-    ASSERT_EQ(Top->getNumChildren(), 39);
-    ASSERT_NO_FATAL_FAILURE(feed(Top));
-    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 3U);
-    EXPECT_EQ(Stat.numFailedToAllocateEdge(), 2U);
+    Worker.doTask(); // 4c4d fits the available slot and is queued.
+    ASSERT_EQ(Queue.count(), 1U);
+    Worker.doTask(); // 3c3d needs a larger slot.
+    ASSERT_EQ(Stat.numFailedToAllocateEdge(), 1U);
+    const auto* Failed = Root->getEdge()[1].getTarget();
+    ASSERT_NE(Failed, nullptr);
+    EXPECT_EQ(Failed->getVisitsAndVirtualLoss(), 0U);
+    ASSERT_NO_FATAL_FAILURE(feed(Root->getEdge()[0].getTarget()));
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 2U);
+    EXPECT_FALSE(Root->isSolved());
+    EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[0]);
     Edges.free(Slot35);
-}
-
-TEST_F(SlabExpansion, FullyBlockedSubtreeLeavesOtherRootMovesAvailable) {
-    const auto State = core::StateBuilder::getInitialState();
-    start(State, 1, {{"7g7f", 0.9f}, {"2g2f", 0.1f}});
-    Worker.doTask();
-    auto* First = Root->getEdge()[0].getTarget();
-    ASSERT_NO_FATAL_FAILURE(feed(First));
-    // Every reply to 7g7f needs 35-37 slots one ply later. The root and
-    // 2g2f need 30, the only available class.
-    for (unsigned I = 0; I < 40 && Queue.count() == 0; ++I) {
-        Worker.doTask();
-    }
-    ASSERT_EQ(Stat.numFailedToAllocateEdge(), First->getNumChildren());
-    ASSERT_NO_FATAL_FAILURE(feed(Root->getEdge()[1].getTarget()));
-    EXPECT_EQ(First->getVisitsAndVirtualLoss(), 1U);
-    EXPECT_EQ(First->getPlyToTerminalSolved(), 0);
-    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 3U);
-    EXPECT_EQ(Root->getPlyToTerminalSolved(), 0);
 }
 
 TEST_F(SlabExpansion, ADrawAndAnAllocationFailureDoNotProveADraw) {
@@ -1137,21 +1137,22 @@ TEST_F(SlabExpansion, ADrawAndAnAllocationFailureDoNotProveADraw) {
     auto* Draw = Worker.collectOneLeaf();
     ASSERT_NE(Draw, nullptr);
     Draw->updateTerminal(0.5f, 1.0f, true);
-    for (int I = 0; I < 8 && !Worker.edgeMemoryExhausted(); ++I) {
-        Worker.doTask();
-    }
-    EXPECT_TRUE(Worker.edgeMemoryExhausted());
+    Worker.doTask();
+    EXPECT_EQ(Stat.numFailedToAllocateEdge(), 1U);
     EXPECT_FALSE(Root->isSolved());
     EXPECT_EQ(Root->mostPromisingEdge()->getTarget(), Draw);
 }
 
-TEST_F(SlabExpansion, ExhaustionStopsANodeLimitedSearchAndReclaimedSpaceWorks) {
+TEST_F(SlabExpansion, WorkerFailureStopsTheMasterUntilTheNextSearch) {
     const auto State = io::sfen::StateBuilder::newState("startpos moves 7g7f");
-    start(State, 3, {{"3c3d", 1.0f}});
-    void* Small = Edges.malloc(sizeof(mcts::Edge));
-    void* Pin = Edges.malloc(2 * sizeof(mcts::Edge));
-    ASSERT_NE(Small, nullptr);
-    ASSERT_NE(Pin, nullptr);
+    start(State, 2, {{"3c3d", 0.7f}, {"4c4d", 0.3f}});
+    void* Slot35 = Edges.malloc(35 * sizeof(mcts::Edge));
+    ASSERT_NE(Slot35, nullptr);
+    Worker.doTask();
+    ASSERT_EQ(Stat.numFailedToAllocateEdge(), 1U);
+    Edges.free(Slot35);
+    Worker.doTask();
+    EXPECT_EQ(Root->getEdge()[1].getTarget(), nullptr);
     ContextManager Context;
     auto Logger = std::make_shared<PVRecordingLogger>();
     std::promise<void> Stopped;
@@ -1173,38 +1174,17 @@ TEST_F(SlabExpansion, ExhaustionStopsANodeLimitedSearchAndReclaimedSpaceWorks) {
     }
     Master.await();
     ASSERT_EQ(Status, std::future_status::ready);
-    EXPECT_EQ(Stat.numFailedToAllocateEdge(), 2U * Root->getNumChildren());
-    EXPECT_EQ(Root->getPlyToTerminalSolved(), 0);
+    EXPECT_EQ(Stat.numFailedToAllocateEdge(), 1U);
+    EXPECT_FALSE(Root->isSolved());
     EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 1U);
     EXPECT_EQ(Queue.count(), 0U);
 
-    // A reservation held by another worker must delay the stop.
-    Worker.doTask();
-    Root->incrementVirtualLoss();
-    for (unsigned I = 0; I < 100; ++I) {
-        Worker.doTask();
-    }
-    EXPECT_FALSE(Worker.edgeMemoryExhausted());
-    Root->decrementVirtualLoss();
-    ASSERT_TRUE(Worker.edgeMemoryExhausted());
-    // A GC free can return an entire slab without changing total usage.
-    const auto Used = Edges.getUsed();
-    std::array<void*, 2> Replacements{};
-    std::thread Collector([&]() {
-        Edges.free(Pin);
-        for (auto& P : Replacements) {
-            P = Edges.malloc(sizeof(mcts::Edge));
-        }
-    });
-    Collector.join();
-    EXPECT_EQ(Edges.getUsed(), Used);
+    Stat.reset();
+    Worker.updateRoot(State, Config, Root);
     Worker.doTask();
     ASSERT_NO_FATAL_FAILURE(feed(Root->getEdge()[0].getTarget()));
     EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 2U);
-    for (auto* P : Replacements) {
-        Edges.free(P);
-    }
-    Edges.free(Small);
+    EXPECT_FALSE(Stat.hasAllocationFailure());
 }
 
 } // namespace

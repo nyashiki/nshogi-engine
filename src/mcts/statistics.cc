@@ -73,6 +73,10 @@ uint64_t Statistics::numFailedToAllocateEdge() const {
     return NumFailedToAllocateEdge.load(std::memory_order_relaxed);
 }
 
+bool Statistics::hasAllocationFailure() const {
+    return numFailedToAllocateNode() != 0 || numFailedToAllocateEdge() != 0;
+}
+
 uint64_t Statistics::numConflictNodeAllocation() const {
     return NumConflictNodeAllocation.load(std::memory_order_relaxed);
 }

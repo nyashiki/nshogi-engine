@@ -8,12 +8,16 @@
 //
 
 #include "../allocator/default.h"
+#include "../globalconfig.h"
+#include "../movelegality.h"
 #include "../selfplay/worker.h"
 
 #include <gtest/gtest.h>
 #include <nshogi/core/movegenerator.h>
 #include <nshogi/io/sfen.h>
+#include <nshogi/ml/common.h>
 
+#include <algorithm>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -35,22 +39,34 @@ constexpr char Countercheck[] = "4kr3/1sK2rg2/3S2B2/4+b4/9/9/9/9/9"
 constexpr char OneReply[] = "g3kr3/1sK2rg2/3S2+B2/3P+b4/9/9/9/9/9"
                             " b P2g2s4n4l16p 2";
 
-enum class Leaf { Evaluated, TerminalLoss, TerminalWin };
+enum class Leaf { Evaluated, TerminalLoss };
 
 class SelfplaySelection : public testing::Test {
  protected:
     allocator::DefaultAllocator Allocator;
     mcts::GarbageCollector GC{1, &Allocator, &Allocator};
+    mcts::EvalCache Cache{1};
     selfplay::SelfplayInfo Info{1};
     selfplay::FrameQueue Input, Output;
     std::vector<core::Position> Taboo;
     selfplay::Worker Worker{&Input, &Output, &Output, &Allocator, &Allocator,
-                            nullptr, 200, 16, 1.0, nullptr, false, &Taboo,
+                            &Cache, 200, 16, 1.0, nullptr, false, &Taboo,
                             &Info};
     std::unique_ptr<selfplay::Frame> Frame;
 
+    void SetUp() override {
+        Worker.start();
+    }
+
+    void TearDown() override {
+        Input.close();
+        Worker.stop();
+        Worker.await();
+    }
+
     void setupFrame(const char* Sfen, int Remaining, bool Gumbel = false) {
         Frame = std::make_unique<selfplay::Frame>(Gumbel, &GC, &Allocator);
+        Frame->setEvaluationCache(&Cache);
         Frame->setState(std::make_unique<core::State>(
             io::sfen::StateBuilder::newState(Sfen)));
         auto& State = *Frame->getState();
@@ -63,11 +79,10 @@ class SelfplaySelection : public testing::Test {
 
     void setupRoot(const char* Sfen, int Remaining, bool Gumbel = false) {
         setupFrame(Sfen, Remaining, Gumbel);
-        auto& State = *Frame->getState();
-        Frame->pushDidFullSearch(true);
-        auto* Root = Frame->getSearchTree()->updateRoot(State, false);
-        const auto Moves = core::MoveGenerator::generateLegalMoves(State);
-        ASSERT_GT(Root->expand(Moves, &Allocator), 0);
+        runToOutput(selfplay::SelfplayPhase::RootPreparation);
+        ASSERT_EQ(Frame->getPhase(), selfplay::SelfplayPhase::Evaluation);
+        auto* Root = Frame->getSearchTree()->getRoot();
+        std::fill(Frame->getNoise().begin(), Frame->getNoise().end(), 0.0);
         for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
             Root->getEdge()[I].setProbability(0.0f);
         }
@@ -91,13 +106,11 @@ class SelfplaySelection : public testing::Test {
             }
             mcts::Pointer<mcts::Node> Child;
             Child.malloc(&Allocator, Root);
-            const float Win = Type == Leaf::Evaluated
-                                  ? NetworkWinRate
-                                  : static_cast<float>(Type == Leaf::TerminalWin);
+            const float Win = Type == Leaf::Evaluated ? NetworkWinRate : 0.0f;
             if (Type == Leaf::Evaluated) {
                 State.doMove(Move);
-                const auto Replies =
-                    core::MoveGenerator::generateLegalMoves(State);
+                auto Generated = core::MoveGenerator::generateLegalMoves(State);
+                const auto Replies = excludePawnDropMate(State, Generated);
                 State.undoMove();
                 ASSERT_GT(Child->expand(Replies, &Allocator), 0);
             }
@@ -114,13 +127,25 @@ class SelfplaySelection : public testing::Test {
     void runToOutput(selfplay::SelfplayPhase Phase) {
         Frame->setPhase(Phase);
         Input.add(std::move(Frame));
-        Worker.start();
         auto Finished = Output.getAll();
-        Input.close();
-        Worker.stop();
-        Worker.await();
         ASSERT_EQ(Finished.size(), 1u);
         Frame = std::move(Finished.front());
+    }
+
+    void expectExpansionWithout(const char* PawnDropMate) {
+        const auto& State = *Frame->getState();
+        const auto Foul =
+            io::sfen::sfenToMove32(State.getPosition(), PawnDropMate);
+        const auto Generated = core::MoveGenerator::generateLegalMoves(State);
+        ASSERT_NE(Generated.find(Foul), Generated.end());
+        const auto* Node = Frame->getNodeToEvaluate();
+        ASSERT_EQ(Node->getNumChildren() + 1u, Generated.size());
+        uint16_t I = 0;
+        for (const auto Move : Generated) {
+            if (Move != Foul) {
+                EXPECT_EQ(Node->getEdge()[I++].getMove(), core::Move16(Move));
+            }
+        }
     }
 
     void expectMove(const char* Expected, float Q) {
@@ -194,13 +219,6 @@ TEST_F(SelfplaySelection, DefenderCanForceAttackerIntoTabooPosition) {
     expectMove("P*2e", 0.5f);
 }
 
-TEST_F(SelfplaySelection, PawnDropMateIsNeverAProvenWin) {
-    setupRoot(PawnDrop, 1);
-    setEdge("P*1a", 10, 0.9f, Leaf::Evaluated);
-    setEdge("P*1h", 1, 0.1f, Leaf::TerminalLoss);
-    expectMove("P*1a", 0.5f);
-}
-
 TEST_F(SelfplaySelection, NetworkCertaintyAndUnvisitedMateKeepVisitRanking) {
     setupRoot(PawnDrop, 1);
     setEdge("G*1h", 0, 0.8f, Leaf::TerminalLoss);
@@ -216,32 +234,63 @@ TEST_F(SelfplaySelection, RootOnlySearchUsesPolicyAndRootValue) {
     expectMove("P*1a", 0.375f);
 }
 
-TEST_F(SelfplaySelection, AlphaZeroSkipsMostVisitedPawnDropMate) {
+TEST_F(SelfplaySelection, AlphaZeroSpendsItsVisitsOnLegalReplies) {
     setupRoot(Countercheck, 1);
-    setEdge("P*5b", 90, 0.9f, Leaf::TerminalWin);
-    setEdge("P*6b", 12, 0.1f, Leaf::Evaluated);
-    expectMove("P*6b", 0.5f);
+    expectExpansionWithout("P*5b");
+    auto* Root = Frame->getSearchTree()->getRoot();
+    setEdge("P*6b", 0, 1.0f, Leaf::Evaluated);
+    Frame->setNumPlayouts(800);
+    runToOutput(selfplay::SelfplayPhase::LeafSelection);
+    ASSERT_EQ(Frame->getPhase(), selfplay::SelfplayPhase::Save);
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 800u);
+    EXPECT_EQ(io::sfen::move32ToSfen(Frame->getState()->getLastMove()), "P*6b");
+    ASSERT_EQ(Frame->getQValues().size(), 1u);
+    EXPECT_FLOAT_EQ(Frame->getQValues().front(), 0.5f);
 }
 
-TEST_F(SelfplaySelection, PawnDropMateIsStillInTheRootSentForEvaluation) {
-    setupFrame(Countercheck, 1);
+TEST_F(SelfplaySelection, PawnDropMateIsAlsoRemovedBelowTheRoot) {
+    setupRoot("4kr3/1sK3g2/3S2B2/4+b4/9/9/9/9/9 w Pr3g2s4n4l17p 1", 8);
+    setEdge("R*4b", 0, 1.0f, Leaf::Evaluated);
+    runToOutput(selfplay::SelfplayPhase::LeafSelection);
+    ASSERT_EQ(Frame->getPhase(), selfplay::SelfplayPhase::Evaluation);
+    ASSERT_NE(Frame->getNodeToEvaluate(), Frame->getSearchTree()->getRoot());
+    EXPECT_EQ(io::sfen::move32ToSfen(Frame->getState()->getLastMove()), "R*4b");
+    expectExpansionWithout("P*5b");
+}
+
+TEST_F(SelfplaySelection, CachedLogitsStayWithTheirLegalMoves) {
+    setupFrame(Countercheck, 1, true);
     runToOutput(selfplay::SelfplayPhase::RootPreparation);
     ASSERT_EQ(Frame->getPhase(), selfplay::SelfplayPhase::Evaluation);
-    auto* Root = Frame->getSearchTree()->getRoot();
-    ASSERT_EQ(Frame->getNodeToEvaluate(), Root);
-    bool Found = false;
+    const auto& State = *Frame->getState();
+    const auto MoveIndex = [&](const char* Name) {
+        const auto Move = io::sfen::sfenToMove32(State.getPosition(), Name);
+        return ml::getMoveIndex<global_config::ChannelsFirst>(
+            State.getSideToMove(), Move);
+    };
+    std::vector<float> Policy(ml::MoveIndexMax, 0.0f);
+    Policy[MoveIndex("P*5b")] = 2000.0f;
+    Policy[MoveIndex("P*6b")] = 1000.0f;
+    Frame->setEvaluation<false>(Policy.data(), 0.75f, 0.0f);
+
+    setupFrame(Countercheck, 1, true);
+    runToOutput(selfplay::SelfplayPhase::RootPreparation);
+    ASSERT_EQ(Frame->getPhase(), selfplay::SelfplayPhase::Save);
+    const auto* Root = Frame->getSearchTree()->getRoot();
     for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
-        if (io::sfen::move16ToSfen(Root->getEdge()[I].getMove()) == "P*5b") {
-            Found = true;
-            break;
-        }
+        const auto& Edge = Root->getEdge()[I];
+        const auto Name = io::sfen::move16ToSfen(Edge.getMove());
+        EXPECT_NE(Name, "P*5b");
+        EXPECT_FLOAT_EQ(Edge.getProbability(), Name == "P*6b" ? 1000.0f : 0.0f);
     }
-    EXPECT_TRUE(Found);
+    EXPECT_EQ(io::sfen::move32ToSfen(Frame->getState()->getLastMove()), "P*6b");
+    ASSERT_EQ(Frame->getVValues().size(), 1u);
+    EXPECT_FLOAT_EQ(Frame->getVValues().front(), 0.75f);
 }
 
-TEST_F(SelfplaySelection, AlphaZeroSkipsUnvisitedWhitePawnDropMate) {
+TEST_F(SelfplaySelection, WhitePawnDropMateIsRemovedBeforeEvaluation) {
     setupRoot(PawnDrop, 1);
-    setEdge("P*1h", 0, 0.9f, Leaf::TerminalWin);
+    expectExpansionWithout("P*1h");
     setEdge("P*1a", 0, 0.1f, Leaf::Evaluated);
     expectMove("P*1a", 0.375f);
 }
@@ -349,9 +398,9 @@ TEST_F(SelfplaySelection, GumbelContinuesWhenAnIntermediateRoundRoundsToZero) {
 class SelfplayGumbelTargets : public SelfplaySelection,
                               public testing::WithParamInterface<uint16_t> {};
 
-TEST_P(SelfplayGumbelTargets, PawnDropMateNeverBecomesATarget) {
+TEST_P(SelfplayGumbelTargets, SamplesFromTheLegalRootEdges) {
     setupRoot(Countercheck, 1, true);
-    setEdge("P*5b", 0, 1000.0f, Leaf::TerminalWin);
+    expectExpansionWithout("P*5b");
     setEdge("P*6b", 0, 10.0f, Leaf::Evaluated);
     setEdge("3c4b+", 0, 5.0f, Leaf::Evaluated);
     auto* Root = Frame->getSearchTree()->getRoot();
@@ -364,10 +413,7 @@ TEST_P(SelfplayGumbelTargets, PawnDropMateNeverBecomesATarget) {
     for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
         auto& Edge = Root->getEdge()[I];
         const auto Move = io::sfen::move16ToSfen(Edge.getMove());
-        if (Move == "P*5b") {
-            EXPECT_FALSE(Frame->getIsTarget()[I]);
-            EXPECT_EQ(Edge.getTarget(), nullptr);
-        } else if (Move == "P*6b" || Move == "3c4b+") {
+        if (Move == "P*6b" || Move == "3c4b+") {
             EXPECT_TRUE(Frame->getIsTarget()[I]);
             EXPECT_NE(Edge.getTarget(), nullptr);
         }
@@ -380,18 +426,33 @@ TEST_P(SelfplayGumbelTargets, PawnDropMateNeverBecomesATarget) {
 INSTANTIATE_TEST_SUITE_P(TopTwoAndAll, SelfplayGumbelTargets,
                          testing::Values(2, 16));
 
-TEST_F(SelfplaySelection, GumbelCanPlayTheOnlyEligibleTarget) {
-    setupRoot(OneReply, 1, true);
-    auto* Root = Frame->getSearchTree()->getRoot();
-    ASSERT_EQ(Root->getNumChildren(), 2);
-    Frame->setNodeToEvaluate(Root);
-    Frame->setNumSamplingMoves(16);
-    Frame->setNumPlayouts(200);
-    runToOutput(selfplay::SelfplayPhase::SequentialHalving);
+TEST_F(SelfplaySelection, SingleLegalReplyUsesTheForcedMoveBudget) {
+    for (bool Gumbel : {false, true}) {
+        SCOPED_TRACE(Gumbel);
+        setupRoot(OneReply, 1, Gumbel);
+        auto* Root = Frame->getSearchTree()->getRoot();
+        ASSERT_EQ(Root->getNumChildren(), 1);
+        ASSERT_EQ(Frame->getDidFullSearch().size(), 1u);
+        EXPECT_FALSE(Frame->getDidFullSearch().back());
+        runToOutput(selfplay::SelfplayPhase::SequentialHalving);
+        ASSERT_EQ(Frame->getPhase(), selfplay::SelfplayPhase::Save);
+        EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 1u);
+        EXPECT_EQ(io::sfen::move32ToSfen(Frame->getState()->getLastMove()),
+                  "3c4b");
+        ASSERT_EQ(Frame->getQValues().size(), 1u);
+        EXPECT_FLOAT_EQ(Frame->getQValues().front(), 0.375f);
+    }
+}
+
+TEST_F(SelfplaySelection, TerminalRootDoesNotAppendATeacher) {
+    setupFrame("9/7B1/9/6K1k/8P/7G1/9/9/9 w - 320", 1);
+    runToOutput(selfplay::SelfplayPhase::RootPreparation);
     ASSERT_EQ(Frame->getPhase(), selfplay::SelfplayPhase::Save);
-    EXPECT_EQ(io::sfen::move32ToSfen(Frame->getState()->getLastMove()), "3c4b");
-    ASSERT_EQ(Frame->getQValues().size(), 1u);
-    EXPECT_FLOAT_EQ(Frame->getQValues().front(), 0.5f);
+    EXPECT_EQ(Frame->getWinner(), core::Black);
+    EXPECT_EQ(Frame->getSearchTree()->getRoot()->getNumChildren(), 0);
+    EXPECT_TRUE(Frame->getDidFullSearch().empty());
+    EXPECT_TRUE(Frame->getQValues().empty());
+    EXPECT_TRUE(Frame->getVValues().empty());
 }
 
 TEST_F(SelfplaySelection, EmptyGumbelTargetSetDoesNotAppendATeacher) {

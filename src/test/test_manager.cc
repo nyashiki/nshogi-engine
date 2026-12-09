@@ -346,6 +346,28 @@ TEST(Manager, NextLimitIsAppliedOnlyAfterPonderingStops) {
     }
 }
 
+TEST(Manager, UnexpandedRootSkipsPawnDropMate) {
+    ContextManager C;
+    configure(C, false);
+    C.setNumSearchThreads(1);
+    C.setThinkingTimeMargin(500);
+    const auto State = nshogi::io::sfen::StateBuilder::newState(
+        "9/9/9/9/8S/9/7kP/9/6LNK w 2R2B3G3S3N3L16Pgp 2");
+    Limit Lim;
+    Lim.ByoyomiMilliSeconds = 200;
+    std::promise<core::Move32> Reply;
+    auto Move = Reply.get_future();
+    mcts::Manager Manager(C.getContext(), std::make_shared<SilentLogger>());
+    Manager.thinkNextMove(
+        State, core::StateConfig{}, Lim, [&](auto M) { Reply.set_value(M); },
+        [](auto* Tree) { EXPECT_EQ(Tree->getRoot()->getNumChildren(), 0U); });
+    ASSERT_EQ(Move.wait_for(5s), std::future_status::ready);
+    const auto Chosen = Move.get();
+    EXPECT_TRUE(isLegal(State, Chosen));
+    EXPECT_NE(Chosen,
+              nshogi::io::sfen::sfenToMove32(State.getPosition(), "P*1h"));
+}
+
 TEST(Manager, ChangedMaxPlyReopensAPreviouslyDrawnChild) {
     ContextManager C;
     configure(C, false);

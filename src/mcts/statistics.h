@@ -29,6 +29,7 @@ class Statistics {
     uint64_t numCheckmate() const;
     uint64_t numFailedToAllocateNode() const;
     uint64_t numFailedToAllocateEdge() const;
+    bool hasAllocationFailure() const;
     uint64_t numConflictNodeAllocation() const;
     uint64_t numSpeculativeFailedEdge() const;
     uint64_t numTooManyVirtualLossEdge() const;

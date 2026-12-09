@@ -233,11 +233,6 @@ class SlabAllocator : public Allocator {
             Sl.ClassIndex = 0;
             pushEmptySlab(S);
         }
-
-        // Only the owner shard's lock can update this counter.
-        auto& Releases = Shards[Owner].Releases;
-        Releases.store(Releases.load(std::memory_order_relaxed) + 1,
-                       std::memory_order_release);
     }
 
     std::size_t getTotal() const override {
@@ -280,14 +275,6 @@ class SlabAllocator : public Allocator {
         return getTotal() - getUsed();
     }
 
-    std::size_t getAvailabilityVersion() const override {
-        std::size_t Sum = 0;
-        for (std::size_t W = 0; W < ShardCount; ++W) {
-            Sum += Shards[W].Releases.load(std::memory_order_acquire);
-        }
-        return Sum;
-    }
-
     bool isAllBlockFree() const {
         for (std::size_t S = 0; S < NumSlabs; ++S) {
             if (Slabs[S].LiveCount != 0) {
@@ -326,11 +313,10 @@ class SlabAllocator : public Allocator {
                   "every slab must hold at least four objects");
 
     // Per-shard state on its own cache lines: lock, partial-slab list
-    // heads, usage and reclamation counters for slabs this shard owns.
+    // heads, and the used-bytes counter for slabs this shard owns.
     struct alignas(128) Shard {
         LockT Lock;
         std::atomic<uint64_t> Used;
-        std::atomic<std::size_t> Releases;
         uint32_t PartialHead[NumClasses];
     };
 
@@ -353,7 +339,6 @@ class SlabAllocator : public Allocator {
                 Shards[W].PartialHead[I] = InvalidIndex;
             }
             Shards[W].Used.store(0, std::memory_order_relaxed);
-            Shards[W].Releases.store(0, std::memory_order_relaxed);
         }
     }
 

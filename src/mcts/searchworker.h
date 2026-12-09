@@ -27,7 +27,6 @@
 
 #include <chrono>
 #include <functional>
-#include <unordered_set>
 #include <vector>
 
 namespace nshogi {
@@ -78,7 +77,6 @@ class SearchWorker : public worker::Worker {
     Edge* computeUCBMaxEdge(Node*, uint16_t NumChildren, uint64_t PriorCounts,
                             bool regardNotVisitedWin,
                             const Edge* RetryEdge = nullptr);
-    bool edgeMemoryExhausted() const;
     void incrementVirtualLosses(Node*);
 
     const bool MyCheckmateSearchEnabled;
@@ -99,20 +97,6 @@ class SearchWorker : public worker::Worker {
     const Edge* LastBlockedEdge;
 
     EvalCache::EvalInfo CacheEvalInfo;
-
- private:
-    template <bool SkipAllocationFailures>
-    Edge* selectEdge(Node*, uint16_t NumChildren, uint64_t PriorCounts,
-                     bool regardNotVisitedWin, const Edge* RetryEdge);
-    void recordAllocationFailure(Node*);
-    bool prepareAllocationRetry();
-
-    // Worker-local for the current search. A failed leaf or subtree is
-    // still unproven. Root progress or reclaimed space makes it eligible again.
-    std::unordered_set<const Node*> AllocationFailures;
-    uint64_t VisitsAtAllocationFailure = 0;
-    std::size_t EdgeAvailabilityAtFailure = 0;
-    bool RecheckingEdgeMemory = false;
 };
 
 class SearchWorkerMaster : public SearchWorker {

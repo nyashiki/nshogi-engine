@@ -18,9 +18,9 @@
 #include "shogi816k.h"
 
 #include <random>
+#include <span>
 #include <vector>
 
-#include <nshogi/core/movelist.h>
 #include <nshogi/core/position.h>
 #include <nshogi/solver/dfpn.h>
 
@@ -44,6 +44,7 @@ class Worker : public worker::Worker {
 
     SelfplayPhase initialize(Frame*);
     SelfplayPhase prepareRoot(Frame*) const;
+    void configureRootSearch(Frame*, std::size_t NumMoves) const;
     SelfplayPhase selectLeaf(Frame*) const;
     SelfplayPhase checkTerminal(Frame*) const;
     SelfplayPhase backpropagate(Frame*) const;
@@ -63,7 +64,7 @@ class Worker : public worker::Worker {
     double computeWinRateOfChild(Frame* F, core::Color SideToMove,
                                  mcts::Node* Child) const;
     float computeQOfSelectedEdge(Frame* F, mcts::Edge* SelectedEdge) const;
-    bool isCheckmated(Frame* F, const core::MoveList& Moves) const;
+    bool isCheckmated(Frame* F, std::span<const core::Move32> Moves) const;
     bool isTaboo(const core::State& State) const;
     int provenLossPlies(core::State& State, const core::StateConfig& Config,
                         int Remaining) const;

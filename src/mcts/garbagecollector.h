@@ -33,6 +33,7 @@ class GarbageCollector {
 
     void addGarbage(Pointer<Node>&& Node);
     void addGarbages(std::vector<Pointer<Node>>&& Nodes);
+    void recycleRoot(Node* Root);
 
  private:
     std::mutex Mtx;

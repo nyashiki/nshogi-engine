@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <memory>
 #include <mutex>
 
 namespace nshogi {
@@ -64,6 +65,17 @@ void GarbageCollector::addGarbages(std::vector<Pointer<Node>>&& Nodes) {
         }
     }
     Cv.notify_all();
+}
+
+void GarbageCollector::recycleRoot(Node* Root) {
+    std::vector<Pointer<Node>> Children;
+    for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
+        Children.emplace_back(Root->getEdge()[I].getTargetWithOwner());
+    }
+    addGarbages(std::move(Children));
+    Root->releaseEdges(EA);
+    std::destroy_at(Root);
+    std::construct_at(Root, nullptr);
 }
 
 void GarbageCollector::mainLoop() {

@@ -9,6 +9,7 @@
 
 #include "searchworker.h"
 #include "../globalconfig.h"
+#include "../movelegality.h"
 
 #include <chrono>
 #include <cmath>
@@ -93,56 +94,14 @@ void SearchWorker::updateRoot(const core::State& S,
     RootPly = State->getPly();
     ConsecutiveNullLeaves = 0;
     LastBlockedEdge = nullptr;
-    AllocationFailures.clear();
-    RecheckingEdgeMemory = false;
-}
-
-void SearchWorker::recordAllocationFailure(Node* N) {
-    if (AllocationFailures.empty()) {
-        const auto Visits = RootNode->getVisitsAndVirtualLoss() & Node::VisitMask;
-        const auto Availability = EA->getAvailabilityVersion();
-        if (Visits != VisitsAtAllocationFailure ||
-            Availability != EdgeAvailabilityAtFailure) {
-            RecheckingEdgeMemory = false;
-        }
-        VisitsAtAllocationFailure = Visits;
-        EdgeAvailabilityAtFailure = Availability;
-    }
-    AllocationFailures.insert(N);
-}
-
-bool SearchWorker::prepareAllocationRetry() {
-    if ((RootNode->getVisitsAndVirtualLoss() & Node::VisitMask) !=
-            VisitsAtAllocationFailure ||
-        EA->getAvailabilityVersion() != EdgeAvailabilityAtFailure) {
-        AllocationFailures.clear();
-        RecheckingEdgeMemory = false;
-    } else if (AllocationFailures.contains(RootNode)) {
-        // The first failure may precede the availability snapshot. Confirm
-        // it with a fresh pass before declaring the entire root exhausted.
-        if (RecheckingEdgeMemory) {
-            return false;
-        }
-        AllocationFailures.clear();
-        RecheckingEdgeMemory = true;
-    }
-    return true;
-}
-
-bool SearchWorker::edgeMemoryExhausted() const {
-    // Include virtual losses here: queued evaluations must be allowed to
-    // finish before the master can stop for lack of an expandable path.
-    return RecheckingEdgeMemory && AllocationFailures.contains(RootNode) &&
-           RootNode->getVisitsAndVirtualLoss() == VisitsAtAllocationFailure &&
-           EA->getAvailabilityVersion() == EdgeAvailabilityAtFailure;
 }
 
 Node* SearchWorker::collectOneLeaf() {
-    Node* CurrentNode = RootNode;
-    const Edge* RetryEdge = std::exchange(LastBlockedEdge, nullptr);
-    if (!AllocationFailures.empty() && !prepareAllocationRetry()) {
+    if (PStat->hasAllocationFailure()) {
         return nullptr;
     }
+    Node* CurrentNode = RootNode;
+    const Edge* RetryEdge = std::exchange(LastBlockedEdge, nullptr);
 
     while (true) {
         const uint64_t VisitsAndVirtualLossOld =
@@ -192,11 +151,8 @@ Node* SearchWorker::collectOneLeaf() {
             NewNode.malloc(NA, CurrentNode);
 
             if (NewNode == nullptr) {
-                // If there is no available memory, it has failed to allocate a
-                // new node. Roll back the expanding mark so that this edge
-                // does not remain in the "being expanded" state forever.
-                E->unmarkExpanding();
                 PStat->incrementNumFailedToAllocateNode();
+                E->unmarkExpanding();
                 cancelVirtualLoss(CurrentNode);
                 return nullptr;
             }
@@ -237,18 +193,6 @@ Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
                                       uint64_t PriorCounts,
                                       bool regardNotVisitedWin,
                                       const Edge* RetryEdge) {
-    if (AllocationFailures.empty()) {
-        return selectEdge<false>(N, NumChildren, PriorCounts,
-                                 regardNotVisitedWin, RetryEdge);
-    }
-    return selectEdge<true>(N, NumChildren, PriorCounts, regardNotVisitedWin,
-                            RetryEdge);
-}
-
-template <bool SkipAllocationFailures>
-Edge* SearchWorker::selectEdge(Node* N, uint16_t NumChildren,
-                               uint64_t PriorCounts, bool regardNotVisitedWin,
-                               const Edge* RetryEdge) {
     assert(NumChildren > 0);
     if (MyCheckmateSearchEnabled) {
         if (N->tryStartMateSearch()) {
@@ -262,7 +206,7 @@ Edge* SearchWorker::selectEdge(Node* N, uint16_t NumChildren,
     // The reservation RMW already returned a coherent N excluding ourselves.
     // Only the first-visit shortcut needs to check for intervening claims.
     assert((PriorCounts & Node::VisitMask) > 0);
-    if (!SkipAllocationFailures && (PriorCounts & Node::VisitMask) == 1) {
+    if ((PriorCounts & Node::VisitMask) == 1) {
         const uint64_t ArrivalRank = PriorCounts >> Node::VirtualLossShift;
         const auto End = N->getExpandedEnd();
         if (ArrivalRank == 0 && End == 0) {
@@ -308,7 +252,6 @@ Edge* SearchWorker::selectEdge(Node* N, uint16_t NumChildren,
     const Edge* BlockedEdge = nullptr;
     double UCBMaxValue = std::numeric_limits<double>::lowest();
     bool AllSolved = true;
-    bool HasAllocationFailure = false;
     int32_t ShortestWin = std::numeric_limits<int32_t>::max();
     int32_t LongestLoss = 0;
     bool HasDraw = false;
@@ -316,24 +259,16 @@ Edge* SearchWorker::selectEdge(Node* N, uint16_t NumChildren,
     for (uint16_t I = 0; I < NumChildren; ++I) {
         auto* const Edge = &N->getEdge()[I];
         auto* const Child = Edge->getTarget();
-        if (Child != nullptr) {
-            if (Child->isSolved()) {
-                const int32_t Ply = Child->getPlyToTerminalSolved();
-                if (Ply < 0) {
-                    ShortestWin = std::min(ShortestWin, -Ply);
-                } else if (Ply > 0) {
-                    LongestLoss = std::max(LongestLoss, Ply);
-                } else {
-                    HasDraw = true;
-                }
-                continue;
+        if (Child != nullptr && Child->isSolved()) {
+            const int32_t Ply = Child->getPlyToTerminalSolved();
+            if (Ply < 0) {
+                ShortestWin = std::min(ShortestWin, -Ply);
+            } else if (Ply > 0) {
+                LongestLoss = std::max(LongestLoss, Ply);
+            } else {
+                HasDraw = true;
             }
-            if constexpr (SkipAllocationFailures) {
-                if (AllocationFailures.contains(Child)) {
-                    HasAllocationFailure = true;
-                    continue;
-                }
-            }
+            continue;
         }
         AllSolved = false;
         const auto Stats =
@@ -385,16 +320,6 @@ Edge* SearchWorker::selectEdge(Node* N, uint16_t NumChildren,
         return nullptr;
     }
     if (AllSolved) {
-        if constexpr (SkipAllocationFailures) {
-            if (HasAllocationFailure) {
-                // Failed allocations leave the outcome unknown.
-                for (uint16_t I = 0; I < NumChildren; ++I) {
-                    AllocationFailures.erase(N->getEdge()[I].getTarget());
-                }
-                AllocationFailures.insert(N);
-                return nullptr;
-            }
-        }
         if (HasDraw) {
             N->setSolvedDraw();
         } else {
@@ -480,8 +405,9 @@ bool SearchWorker::doTask() {
     }
 
     // Resolving a node from all its children requires every legal reply.
-    const auto Moves = core::MoveGenerator::generateLegalMoves<false>(*State);
-    if (Moves.size() == 0) {
+    auto Generated = core::MoveGenerator::generateLegalMoves<false>(*State);
+    const auto Moves = excludePawnDropMate(*State, Generated);
+    if (Moves.empty()) {
         PStat->incrementNumCheckmate();
 
         // A pawn drop that leaves no replies is a foul only if it gave check.
@@ -509,9 +435,8 @@ bool SearchWorker::doTask() {
     // This occurs when there is no available memory for edges.
     if (NumMoves == -1) {
         assert(LeafNode->getEdge() == nullptr);
-        recordAllocationFailure(LeafNode);
-        cancelVirtualLoss(LeafNode);
         PStat->incrementNumFailedToAllocateEdge();
+        cancelVirtualLoss(LeafNode);
         return false;
     }
 
@@ -760,6 +685,10 @@ bool SearchWorkerMaster::checkNodeLimit() const {
 }
 
 bool SearchWorkerMaster::checkMemoryBudget() const {
+    if (PStat->hasAllocationFailure()) {
+        Logger->printLog("Search tree allocation failed.");
+        return true;
+    }
     const double Factor = PContext->getMemoryLimitFactor();
 
     if (NA->getTotal() > 0 &&
@@ -768,9 +697,8 @@ bool SearchWorkerMaster::checkMemoryBudget() const {
         return true;
     }
 
-    if (edgeMemoryExhausted() ||
-        (EA->getTotal() > 0 &&
-         (double)EA->getUsed() >= (double)EA->getTotal() * Factor)) {
+    if (EA->getTotal() > 0 &&
+        (double)EA->getUsed() >= (double)EA->getTotal() * Factor) {
         Logger->printLog("Memory limit (Edge).");
         return true;
     }

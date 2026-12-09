@@ -27,6 +27,7 @@
 #include <nshogi/core/movelist.h>
 #include <nshogi/core/state.h>
 #include <nshogi/core/types.h>
+#include <span>
 #include <utility>
 
 namespace nshogi {
@@ -216,7 +217,7 @@ struct Node {
         return DrawRatePredicted;
     }
 
-    inline int16_t expand(const nshogi::core::MoveList& MoveList,
+    inline int16_t expand(std::span<const core::Move32> MoveList,
                           allocator::Allocator* Allocator) {
         assert((VisitsAndVirtualLoss & VisitMask) == 0);
         assert(MoveList.size() > 0);
@@ -310,7 +311,9 @@ struct Node {
             return nullptr;
         }
 
-        const auto SMove = getSolverResult();
+        if (auto* SolverEdge = getSolverEdge()) {
+            return SolverEdge;
+        }
 
         uint64_t MostVisitedCount = 0;
         Edge* MostVisitedEdge = nullptr;
@@ -319,10 +322,6 @@ struct Node {
         for (uint16_t I = 0; I < NumChildren_; ++I) {
             Edge* E = &getEdge()[I];
             const Node* Child = E->getTarget();
-
-            if (SMove == E->getMove()) {
-                return E;
-            }
 
             if (Child == nullptr) {
                 // An unsearched move is still preferable to a proven loss.
@@ -363,8 +362,7 @@ struct Node {
             }
         }
 
-        // If every move is a proven loss, retain the prior-ordered fallback.
-        return MostVisitedEdge != nullptr ? MostVisitedEdge : &getEdge()[0];
+        return MostVisitedEdge != nullptr ? MostVisitedEdge : longestLossEdge();
     }
 
     Edge* mostPromisingEdgeV2() {
@@ -374,25 +372,30 @@ struct Node {
             return nullptr;
         }
 
-        const auto SMove = getSolverResult();
+        if (auto* SolverEdge = getSolverEdge()) {
+            return SolverEdge;
+        }
 
         double ScoreMax = 0;
-        Edge* ScoreMaxEdge = &getEdge()[0];
+        Edge* ScoreMaxEdge = nullptr;
 
         for (uint16_t I = 0; I < NumChildren_; ++I) {
             Edge* E = &getEdge()[I];
             const Node* Child = E->getTarget();
 
-            if (SMove == E->getMove()) {
-                return E;
-            }
-
             if (Child == nullptr) {
+                if (ScoreMaxEdge == nullptr) {
+                    ScoreMaxEdge = E;
+                }
                 continue;
             }
 
-            if (Child->getPlyToTerminalSolved() < 0) {
+            const auto Ply = Child->getPlyToTerminalSolved();
+            if (Ply < 0) {
                 return E;
+            }
+            if (Ply > 0) {
+                continue;
             }
 
             // Rank accumulated neutral scores from the parent's perspective.
@@ -400,13 +403,13 @@ struct Node {
             const double ChildScore =
                 (double)Stats.Visits - Stats.ExpectedScoreSum;
 
-            if (ChildScore > ScoreMax) {
+            if (ScoreMaxEdge == nullptr || ChildScore > ScoreMax) {
                 ScoreMax = ChildScore;
                 ScoreMaxEdge = E;
             }
         }
 
-        return ScoreMaxEdge;
+        return ScoreMaxEdge != nullptr ? ScoreMaxEdge : longestLossEdge();
     }
 
     Edge* mostPromisingEdge() {
@@ -441,6 +444,33 @@ struct Node {
     }
 
  private:
+    Edge* getSolverEdge() {
+        const auto Move = getSolverResult();
+        if (!Move.isNone() && !Move.isInvalid()) {
+            // The solver's mating move can follow a tree win in prior order.
+            for (uint16_t I = 0; I < NumChildren; ++I) {
+                if (Edges[I].getMove() == Move) {
+                    return &Edges[I];
+                }
+            }
+        }
+        return nullptr;
+    }
+
+    // Called only when every legal move gives the opponent a proven win.
+    Edge* longestLossEdge() {
+        Edge* Best = nullptr;
+        int16_t Longest = 0;
+        for (uint16_t I = 0; I < NumChildren; ++I) {
+            const auto Ply = Edges[I].getTarget()->getPlyToTerminalSolved();
+            if (Ply > Longest) {
+                Longest = Ply;
+                Best = &Edges[I];
+            }
+        }
+        return Best;
+    }
+
     template <bool DecrementVirtualLoss>
     void recordVisit(double Score, double Draw) {
         // Lock only this node, releasing it before moving to its parent.

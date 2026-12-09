@@ -9,6 +9,7 @@
 
 #include "worker.h"
 #include "../mcts/pointer.h"
+#include "../movelegality.h"
 
 #include <algorithm>
 #include <cmath>
@@ -35,29 +36,6 @@ bool isTerminalRepetition(const core::State& State) {
     return Status == core::RepetitionStatus::Repetition ||
            Status == core::RepetitionStatus::WinRepetition ||
            Status == core::RepetitionStatus::LossRepetition;
-}
-
-bool isPawnDropMate(core::State& State, core::Move16 Move) {
-    if (!Move.drop()) {
-        return false;
-    }
-    const auto Drop = State.getMove32FromMove16(Move);
-    if (Drop.pieceType() != core::PTK_Pawn) {
-        return false;
-    }
-    const auto Side = State.getSideToMove();
-    const auto Forward = Side == core::Black ? core::North : core::South;
-    const auto Attacked = Move.to() + Forward;
-    if (Attacked != State.getKingSquare(~Side)) {
-        return false;
-    }
-    State.doMove(Drop);
-    // An adjacent pawn check can only be evaded by a king move or a capture.
-    const bool Mate =
-        State.isInCheck() &&
-        core::MoveGenerator::generateLegalMoves<false>(State).size() == 0;
-    State.undoMove();
-    return Mate;
 }
 
 bool lastMoveWasCheckingPawnDrop(const core::State& State) {
@@ -202,14 +180,14 @@ SelfplayPhase Worker::initialize(Frame* F) {
 }
 
 SelfplayPhase Worker::prepareRoot(Frame* F) const {
-    // Update the search tree.
     F->getSearchTree()->updateRoot(*F->getState(), false);
     F->setRootPly(F->getState()->getPly());
+    return SelfplayPhase::LeafSelection;
+}
 
-    const auto Moves = core::MoveGenerator::generateLegalMoves(*F->getState());
-
+void Worker::configureRootSearch(Frame* F, std::size_t NumMoves) const {
     // Sample only the noises consumed by the root's legal moves.
-    for (std::size_t I = 0; I < Moves.size(); ++I) {
+    for (std::size_t I = 0; I < NumMoves; ++I) {
         F->getNoise().at(I) = sampleNoise(F);
     }
     // Note: in the non-gumbel (Dirichlet) case, the gamma samples are
@@ -218,13 +196,13 @@ SelfplayPhase Worker::prepareRoot(Frame* F) const {
 
     std::uniform_real_distribution<double> Distribution(0.0, 1.0);
     const double R = Distribution(MT);
-    if (Moves.size() == 1 || R > MyFullSearchRatio) {
+    if (NumMoves == 1 || R > MyFullSearchRatio) {
         if (F->isGumbel()) {
             // NumPlayouts == NumSamplingMoves.
             F->setNumPlayouts(MyNumSamplingMoves);
             F->setNumSamplingMoves(MyNumSamplingMoves);
         } else {
-            if (Moves.size() == 1) {
+            if (NumMoves == 1) {
                 F->setNumPlayouts(1);
             } else {
                 F->setNumPlayouts(std::max((uint64_t)1, MyNumPlayouts / 4));
@@ -239,8 +217,6 @@ SelfplayPhase Worker::prepareRoot(Frame* F) const {
         }
         F->pushDidFullSearch(true);
     }
-
-    return SelfplayPhase::LeafSelection;
 }
 
 SelfplayPhase Worker::selectLeaf(Frame* F) const {
@@ -347,12 +323,16 @@ SelfplayPhase Worker::checkTerminal(Frame* F) const {
         }
     }
 
-    const auto LegalMoves =
-        nshogi::core::MoveGenerator::generateLegalMoves(*F->getState());
-
-    if (LegalMoves.size() == 0) {
-        assert(F->getNodeToEvaluate() != F->getSearchTree()->getRoot());
-        const bool PawnDropMate = lastMoveWasCheckingPawnDrop(*F->getState());
+    auto& State = *F->getState();
+    auto Generated = core::MoveGenerator::generateLegalMoves(State);
+    const auto LegalMoves = excludePawnDropMate(State, Generated);
+    if (LegalMoves.empty()) {
+        const bool PawnDropMate = lastMoveWasCheckingPawnDrop(State);
+        if (F->getNodeToEvaluate() == F->getSearchTree()->getRoot()) {
+            const auto Side = State.getSideToMove();
+            F->setWinner(PawnDropMate ? Side : ~Side);
+            return SelfplayPhase::Save;
+        }
         F->setEvaluation<true>(nullptr, PawnDropMate ? 1.0f : 0.0f, 0.0f);
         return SelfplayPhase::Backpropagation;
     }
@@ -364,17 +344,14 @@ SelfplayPhase Worker::checkTerminal(Frame* F) const {
         return SelfplayPhase::Backpropagation;
     }
 
-    // Checkmate by search.
-    if (F->getState()->getPly() > F->getRootPly()) {
-        if (isCheckmated(F, LegalMoves)) {
-            F->setEvaluation<true>(nullptr, 0.0f, 0.0f);
-            assert(F->getNodeToEvaluate() != F->getSearchTree()->getRoot());
-            return SelfplayPhase::Backpropagation;
-        } else if (!solver::dfs::solve(F->getState(), LeafMateDepth).isNone()) {
-            F->setEvaluation<true>(nullptr, 1.0f, 0.0f);
-            assert(F->getNodeToEvaluate() != F->getSearchTree()->getRoot());
-            return SelfplayPhase::Backpropagation;
-        }
+    if (F->getNodeToEvaluate() == F->getSearchTree()->getRoot()) {
+        configureRootSearch(F, LegalMoves.size());
+    } else if (isCheckmated(F, LegalMoves)) {
+        F->setEvaluation<true>(nullptr, 0.0f, 0.0f);
+        return SelfplayPhase::Backpropagation;
+    } else if (!solver::dfs::solve(&State, LeafMateDepth).isNone()) {
+        F->setEvaluation<true>(nullptr, 1.0f, 0.0f);
+        return SelfplayPhase::Backpropagation;
     }
 
     const int16_t NumEdges = F->getNodeToEvaluate()->expand(LegalMoves, EA);
@@ -386,7 +363,7 @@ SelfplayPhase Worker::checkTerminal(Frame* F) const {
     // Check evaluation cache.
     if (EvalCache != nullptr) {
         auto& EvalInfo = CacheEvalInfo;
-        if (EvalCache->load(*F->getState(), &EvalInfo) &&
+        if (EvalCache->load(State, &EvalInfo) &&
             EvalInfo.NumMoves == LegalMoves.size()) {
             F->setEvaluation<true>(EvalInfo.Policy.data(), EvalInfo.WinRate,
                                    EvalInfo.DrawRate);
@@ -507,8 +484,10 @@ SelfplayPhase Worker::judge(Frame* F) const {
         return SelfplayPhase::Save;
     }
 
-    if (core::MoveGenerator::generateLegalMoves(*F->getState()).size() == 0) {
-        const auto& State = *F->getState();
+    auto& State = *F->getState();
+    const auto Moves = core::MoveGenerator::generateLegalMoves(State);
+    if (Moves.size() == 0 ||
+        (Moves.size() == 1 && isPawnDropMate(State, Moves[0]))) {
         const auto Side = State.getSideToMove();
         F->setWinner(lastMoveWasCheckingPawnDrop(State) ? Side : ~Side);
         return SelfplayPhase::Save;
@@ -553,9 +532,6 @@ SelfplayPhase Worker::transition(Frame* F) const {
         std::tuple<bool, int, uint64_t, float> BestRank{};
         for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
             auto* Edge = &Root->getEdge()[I];
-            if (isPawnDropMate(State, Edge->getMove())) {
-                continue;
-            }
             const auto* Child = Edge->getTarget();
             const uint64_t Visits = Child ? Child->getVisitsAndVirtualLoss() : 0;
             int WinPlies = 0;
@@ -605,8 +581,7 @@ SelfplayPhase Worker::transition(Frame* F) const {
     }
 
     if (Selected == nullptr) {
-        // The only generated move was an illegal pawn drop. There is no
-        // move or corresponding teacher to append for this turn.
+        // No move was selected, so this turn has no teacher.
         F->popDidFullSearch();
         F->setWinner(~State.getSideToMove());
         return SelfplayPhase::Save;
@@ -740,7 +715,7 @@ float Worker::computeQOfSelectedEdge(Frame* F, mcts::Edge* SelectedEdge) const {
                                  F->getSearchTree()->getRoot());
 }
 
-bool Worker::isCheckmated(Frame* F, const core::MoveList& Moves) const {
+bool Worker::isCheckmated(Frame* F, std::span<const core::Move32> Moves) const {
     if (!F->getState()->isInCheck()) {
         return false;
     }
@@ -776,8 +751,9 @@ int Worker::provenLossPlies(core::State& State, const core::StateConfig& Config,
         return 0;
     }
 
-    const auto Replies = core::MoveGenerator::generateLegalMoves<false>(State);
-    if (Replies.size() == 0) {
+    auto Generated = core::MoveGenerator::generateLegalMoves<false>(State);
+    const auto Replies = excludePawnDropMate(State, Generated);
+    if (Replies.empty()) {
         return lastMoveWasCheckingPawnDrop(State) ? 0 : 1;
     }
     if (isTaboo(State)) {
@@ -813,25 +789,22 @@ std::size_t Worker::sampleTopMMoves(Frame* F) const {
 
     auto* Root = F->getSearchTree()->getRoot();
     auto& IsTarget = F->getIsTarget();
-    IsTarget.assign(Root->getNumChildren(), false);
+    const auto NumMoves = Root->getNumChildren();
+    IsTarget.assign(NumMoves, false);
     std::pair<double, std::size_t> ScoreWithIndex[600];
-    std::size_t NumEligible = 0;
-    for (std::size_t I = 0; I < IsTarget.size(); ++I) {
+    for (std::size_t I = 0; I < NumMoves; ++I) {
         const auto& Edge = Root->getEdge()[I];
-        if (!isPawnDropMate(*F->getState(), Edge.getMove())) {
-            ScoreWithIndex[NumEligible++] =
-                {F->getNoise().at(I) + Edge.getProbability(), I};
-        }
+        ScoreWithIndex[I] = {F->getNoise().at(I) + Edge.getProbability(), I};
     }
 
     // Visit each sampled move at least once. With no child playouts, play
     // the eligible move with the highest perturbed policy.
     const auto NumTargets = std::min<uint64_t>(
-        {NumEligible, F->getNumSamplingMoves(),
+        {NumMoves, F->getNumSamplingMoves(),
          std::max<uint64_t>(1, F->getNumPlayouts())});
-    if (NumTargets < NumEligible) {
+    if (NumTargets < NumMoves) {
         std::partial_sort(ScoreWithIndex, ScoreWithIndex + NumTargets,
-                          ScoreWithIndex + NumEligible,
+                          ScoreWithIndex + NumMoves,
                           [](const auto& A, const auto& B) {
                               return A.first > B.first;
                           });

@@ -68,7 +68,6 @@ Node* Tree::updateRoot(const nshogi::core::State& State, bool ReUse) {
                 Pointer<Node> NextRoot = std::move(E->getTargetWithOwner());
 
                 if (NextRoot == nullptr) {
-                    Garbages.emplace_back(std::move(Root));
                     GC->addGarbages(std::move(Garbages));
                     return createNewRoot(State);
                 }
@@ -123,19 +122,19 @@ Node* Tree::createNewRoot(const nshogi::core::State& State) {
         PLogger->printLog("Creating a new root.");
     }
 
-    GC->addGarbage(std::move(Root));
-    if (PLogger != nullptr) {
-        PLogger->printLog("Threw the previous root away.");
-    }
-
-    Root.malloc(NA, nullptr);
-
-    if (Root == nullptr) {
+    Pointer<Node> NewRoot;
+    if (NewRoot.malloc(NA, nullptr) != nullptr) {
+        GC->addGarbage(std::move(Root));
+        Root = std::move(NewRoot);
+    } else if (Root != nullptr) {
+        // The chosen move may have no child when the node pool is full.
+        GC->recycleRoot(Root.get());
+    } else {
         throw std::runtime_error("Failed to allocate a root node.");
     }
 
     if (PLogger != nullptr) {
-        PLogger->printLog("New root is now allocated.");
+        PLogger->printLog("New root is ready.");
     }
 
     RootState = std::make_unique<core::State>(State.clone());

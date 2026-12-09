@@ -8,6 +8,7 @@
 //
 
 #include "../allocator/default.h"
+#include "../allocator/fixed_allocator.h"
 #include "../mcts/tree.h"
 
 #include <gtest/gtest.h>
@@ -151,6 +152,13 @@ TEST_F(SearchTree, ProvenWinAndSolverMoveOverrideVisits) {
     EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[2]);
     Root->setSolverResult(Root->getEdge()[1].getMove());
     EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[1]);
+    // A direct proof also wins when its edge comes after the tree win and
+    // has never been visited.
+    Root->setSolverResult(Root->getEdge()[3].getMove());
+    EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[3]);
+    EXPECT_EQ(Root->mostPromisingEdgeV2(), &Root->getEdge()[3]);
+    Root->setSolverResult(core::Move16::MoveInvalid());
+    EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[2]);
 }
 
 TEST_F(SearchTree, EqualVisitsKeepPriorOrder) {
@@ -185,6 +193,15 @@ TEST_F(SearchTree, AllProvenLossesStillReturnAMove) {
         addChild(Root, I, 1, 3);
     }
     EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[0]);
+}
+
+TEST_F(SearchTree, ForcedLossDelaysMateAndBreaksDistanceTiesByPrior) {
+    auto* Root = expandRoot(Initial);
+    for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
+        addChild(Root, I, I == 0 ? 100 : 1, I == 2 || I == 4 ? 5 : 1);
+    }
+    EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[2]);
+    EXPECT_EQ(Root->mostPromisingEdgeV2(), &Root->getEdge()[2]);
 }
 
 TEST_F(SearchTree, RewindReplacesRootDespiteRetainedLastMove) {
@@ -252,6 +269,30 @@ TEST_F(SearchTree, MissingChildCreatesRootAtRequestedPosition) {
     Tree.updateRoot(State);
     expectState(State);
     EXPECT_EQ(Tree.getRoot()->getVisitsAndVirtualLoss(), 0U);
+}
+
+TEST_F(SearchTree, FullNodePoolCanAdvanceToAnUnexpandedMove) {
+    allocator::FixedAllocator<sizeof(mcts::Node)> Nodes;
+    Nodes.resize(2 * sizeof(mcts::Node));
+    {
+        mcts::GarbageCollector Collector(1, &Nodes, &Allocator);
+        mcts::Tree LimitedTree(&Collector, &Nodes, nullptr);
+        auto State = Initial.clone();
+        auto* Root = LimitedTree.updateRoot(State);
+        const auto Moves = core::MoveGenerator::generateLegalMoves(State);
+        ASSERT_GT(Root->expand(Moves, &Allocator), 1);
+        mcts::Pointer<mcts::Node> Child;
+        ASSERT_NE(Child.malloc(&Nodes, Root), nullptr);
+        Root->publishChild(&Root->getEdge()[0], std::move(Child));
+        Root->incrementVisits();
+
+        State.doMove(Moves[1]);
+        ASSERT_EQ(LimitedTree.updateRoot(State), Root);
+        EXPECT_EQ(Root->getNumChildren(), 0U);
+        EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 0U);
+        EXPECT_EQ(LimitedTree.getRootState()->getHash(), State.getHash());
+    }
+    EXPECT_EQ(Nodes.getUsed(), 0U);
 }
 
 TEST_F(SearchTree, RepetitionChildIsReplacedWithFreshRoot) {

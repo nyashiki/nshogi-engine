@@ -30,13 +30,6 @@ class Allocator {
     virtual std::size_t getTotal() const = 0;
     virtual std::size_t getUsed() const = 0;
     virtual std::size_t getFree() const = 0;
-
-    // A change lets the search retry allocations it previously could not
-    // satisfy. Size-class allocators can expose reclamation even when total
-    // free bytes stay the same.
-    virtual std::size_t getAvailabilityVersion() const {
-        return getFree();
-    }
 };
 
 } // namespace allocator

@@ -9,6 +9,7 @@
 
 #include "manager.h"
 #include "../io/book.h"
+#include "../movelegality.h"
 
 #include <algorithm>
 #include <cmath>
@@ -479,15 +480,19 @@ core::Move32 Manager::getBestmove(Node* Root) {
         // An immediate stop can finish before the root has been expanded.
         // Return a legal move if one exists, rather than resigning merely
         // because no search result is available yet.
-        const auto Moves =
-            core::MoveGenerator::generateLegalMoves(*CurrentState);
-        return Moves.size() == 0 ? core::Move32::MoveNone() : Moves[0];
+        auto Generated = core::MoveGenerator::generateLegalMoves(*CurrentState);
+        const auto Moves = excludePawnDropMate(*CurrentState, Generated);
+        return Moves.empty() ? core::Move32::MoveNone() : Moves.front();
     }
 
     return CurrentState->getMove32FromMove16(BestEdge->getMove());
 }
 
 bool Manager::checkMemoryBudgetForPondering() {
+    if (Stat.hasAllocationFailure()) {
+        PLogger->printLog("Pondering skipped after search allocation failure.");
+        return true;
+    }
     if (NodeAllocator.getTotal() > 0 &&
         (double)NodeAllocator.getUsed() >
             (double)NodeAllocator.getTotal() * 0.8) {
