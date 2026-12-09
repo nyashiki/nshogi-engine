@@ -19,7 +19,7 @@ namespace score {
 
 // The network predicts P(win | not draw) and P(draw). Search accumulates
 // E = P(win) + P(draw) / 2 instead, so averaging and changing perspective
-// remain linear. The draw value is applied only when selecting a move.
+// remain linear. Apply the side's draw value when comparing alternatives.
 inline double toExpectedScore(double ConditionalWinRate, double DrawRate) {
     return (1.0 - DrawRate) * ConditionalWinRate + 0.5 * DrawRate;
 }

@@ -84,6 +84,14 @@ TEST(Score, CertainDrawIgnoresConditionalWinRate) {
     }
 }
 
+TEST(Score, TwoChangesOfPerspectivePreserveSmallWinProbabilities) {
+    Node Root(nullptr), Parent(&Root), Leaf(&Parent);
+    constexpr float Win = 1e-20f; // 1 - Win rounds to 1 in double.
+    Leaf.updateAncestors<false>(Win, 0.0f);
+    EXPECT_EQ(Parent.getExpectedScoreAccumulated(), 1.0);
+    EXPECT_EQ(Root.getExpectedScoreAccumulated(), Win);
+}
+
 TEST(Score, WithoutDrawsMatchesOrdinaryWinRate) {
     Node N(nullptr);
     N.updateAncestors<false>(0.25f, 0.0f);
@@ -91,6 +99,33 @@ TEST(Score, WithoutDrawsMatchesOrdinaryWinRate) {
         EXPECT_DOUBLE_EQ(N.getScore(DrawValue), 0.25);
         EXPECT_DOUBLE_EQ(N.getSearchStats().scoreFromParent(DrawValue), 0.75);
     }
+}
+
+TEST(Score, EachVisitKeepsTheDrawRateOfItsBetterAlternative) {
+    Node Root(nullptr), Parent(&Root), Leaf(&Parent), KnownDraw(&Parent);
+    Parent.setDrawValue(0.75f);
+    Leaf.updateAncestors<false>(1.0f, 0.0f); // Loss at Parent.
+    for (Node* N : {&KnownDraw, &Parent, &Root}) {
+        N->incrementVirtualLoss();
+    }
+    KnownDraw.updateTerminal(0.5f, 1.0f, true);
+
+    Leaf.updateAncestors<false>(0.5f, 0.25f); // Parent prefers its draw.
+    Leaf.updateAncestors<false>(0.0f, 0.0f);  // Parent prefers this win.
+    Leaf.updateAncestors<false>(0.25f, 0.0f); // Q = .75 ties the draw.
+    EXPECT_EQ(Root.getVisitsAndVirtualLoss(), 5U);
+    EXPECT_DOUBLE_EQ(Parent.getExpectedScoreAccumulated(), 2.75);
+    EXPECT_DOUBLE_EQ(Root.getExpectedScoreAccumulated(), 2.25);
+    EXPECT_DOUBLE_EQ(Root.getDrawRateAccumulated(), 2.0);
+    EXPECT_DOUBLE_EQ(Leaf.getDrawRateAccumulated(), 0.25);
+
+    Node Mate(&Parent);
+    Mate.setPlyToTerminalSolved(-3);
+    EXPECT_DOUBLE_EQ(Root.getExpectedScoreAccumulated(), 2.25);
+    Leaf.updateAncestors<false>(0.5f, 1.0f); // Parent now has a win.
+    EXPECT_EQ(Root.getVisitsAndVirtualLoss(), 6U);
+    EXPECT_DOUBLE_EQ(Root.getExpectedScoreAccumulated(), 2.25);
+    EXPECT_DOUBLE_EQ(Root.getDrawRateAccumulated(), 2.0);
 }
 
 TEST(Score, VirtualLossPenalizesTheEntireParentScore) {

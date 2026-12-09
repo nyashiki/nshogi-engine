@@ -27,6 +27,7 @@
 #include <nshogi/core/movelist.h>
 #include <nshogi/core/state.h>
 #include <nshogi/core/types.h>
+#include <utility>
 
 namespace nshogi {
 namespace engine {
@@ -38,14 +39,14 @@ struct Node {
         : Parent(ParentNode)
         , NumChildren(0)
         , ExpandedEnd(0)
+        , Repetition(core::RepetitionStatus::NoRepetition)
         , VisitsAndVirtualLoss(0)
         , ExpectedScoreAccumulated(0)
         , DrawRateAccumulated(0)
         , PlyToTerminalSolved(0)
-        , WinRatePredicted(0)
-        , DrawRatePredicted(0)
         , SolverMove(core::Move16::MoveNone().value())
-        , Repetition(core::RepetitionStatus::NoRepetition) {
+        , WinRatePredicted(0)
+        , DrawRatePredicted(0) {
     }
 
     static constexpr int VirtualLossShift = 40;
@@ -131,11 +132,14 @@ struct Node {
             return Visits + VirtualLoss;
         }
 
+        double scoreSumFromParent(double DrawValue) const {
+            return math::score::withDrawValue((double)Visits - ExpectedScoreSum,
+                                              DrawSum, DrawValue);
+        }
+
         double scoreFromParent(double DrawValue) const {
             assert(Visits > 0);
-            return math::score::withDrawValue((double)Visits - ExpectedScoreSum,
-                                              DrawSum, DrawValue) /
-                   (double)virtualVisits();
+            return scoreSumFromParent(DrawValue) / (double)virtualVisits();
         }
     };
 
@@ -171,8 +175,37 @@ struct Node {
         return PlyToTerminalSolved.load(std::memory_order_acquire);
     }
 
+    bool isSolved() const {
+        return Solved.load(std::memory_order_acquire);
+    }
+
+    bool isSolvedDraw() const {
+        return isSolved() && getPlyToTerminalSolved() == 0;
+    }
+
+    void setSolvedDraw() {
+        if (Parent != nullptr) {
+            Parent->SolvedMoves.fetch_or(DrawingMove,
+                                         std::memory_order_relaxed);
+        }
+        PlyToTerminalSolved.store(0, std::memory_order_relaxed);
+        Solved.store(true, std::memory_order_release);
+    }
+
     inline void setPlyToTerminalSolved(int16_t Ply) {
+        if (Ply > 0) {
+            SolvedMoves.fetch_or(WinningMove, std::memory_order_relaxed);
+        } else if (Ply < 0 && Parent != nullptr) {
+            Parent->SolvedMoves.fetch_or(WinningMove,
+                                         std::memory_order_relaxed);
+        }
         PlyToTerminalSolved.store(Ply, std::memory_order_release);
+        Solved.store(Ply != 0, std::memory_order_release);
+    }
+
+    // Set by the expansion owner before publishing the first visit.
+    void setDrawValue(float Value) {
+        SideDrawValue = Value;
     }
 
     inline float getWinRatePredicted() const {
@@ -229,26 +262,37 @@ struct Node {
     inline void updateAncestors(float ConditionalWinRate, float DrawRate) {
         // Convert once at the leaf, before averaging. Keep the raw network
         // predictions in WinRatePredicted/DrawRatePredicted for later visits.
-        const double ExpectedScore =
+        double ExpectedScore =
             math::score::toExpectedScore(ConditionalWinRate, DrawRate);
-        const double FlipExpectedScore = 1.0 - ExpectedScore;
-        Node* N = this;
-
-        do {
-            N->recordVisit<DecrementVirtualLoss>(ExpectedScore, DrawRate);
-
-            N = N->getParent();
-            if (N == nullptr) {
-                break;
+        double OpponentScore = 1.0 - ExpectedScore;
+        for (Node* N = this; N != nullptr; N = N->Parent) {
+            const auto Moves = N->SolvedMoves.load(std::memory_order_relaxed);
+            if (Moves != 0) {
+                const bool Win = (Moves & WinningMove) != 0;
+                const double SolvedQ = Win ? 1.0 : N->SideDrawValue;
+                if (SolvedQ > math::score::withDrawValue(
+                                  ExpectedScore, DrawRate, N->SideDrawValue)) {
+                    ExpectedScore = Win ? 1.0 : 0.5;
+                    OpponentScore = 1.0 - ExpectedScore;
+                    DrawRate = Win ? 0.0f : 1.0f;
+                }
             }
+            N->recordVisit<DecrementVirtualLoss>(ExpectedScore, DrawRate);
+            // Flipping twice by subtraction can round a small score to zero.
+            std::swap(ExpectedScore, OpponentScore);
+        }
+    }
 
-            // Flip.
-            // Manually write flip version instead of
-            // using `Flip` variable to unroll the loop.
-            N->recordVisit<DecrementVirtualLoss>(FlipExpectedScore, DrawRate);
-
-            N = N->getParent();
-        } while (N != nullptr);
+    void updateTerminal(float WinRate, float DrawRate, bool Proven) {
+        setEvaluation(nullptr, WinRate, DrawRate);
+        if (Proven) {
+            if (DrawRate == 0.0f) {
+                setPlyToTerminalSolved(WinRate == 1.0f ? 1 : -1);
+            } else {
+                setSolvedDraw();
+            }
+        }
+        updateAncestors(WinRate, DrawRate);
     }
 
     inline core::RepetitionStatus getRepetitionStatus() const {
@@ -270,6 +314,7 @@ struct Node {
 
         uint64_t MostVisitedCount = 0;
         Edge* MostVisitedEdge = nullptr;
+        Edge* DrawEdge = nullptr;
 
         for (uint16_t I = 0; I < NumChildren_; ++I) {
             Edge* E = &getEdge()[I];
@@ -287,20 +332,34 @@ struct Node {
                 continue;
             }
 
-            if (Child->getPlyToTerminalSolved() < 0) {
-                return E;
+            if (Child->isSolved()) {
+                const auto Ply = Child->getPlyToTerminalSolved();
+                if (Ply < 0) {
+                    return E;
+                }
+                if (Ply == 0 && DrawEdge == nullptr) {
+                    DrawEdge = E;
+                }
+                continue;
             }
 
             const uint64_t ChildVisits =
                 Child->getVisitsAndVirtualLoss() & VisitMask;
-
-            if (Child->getPlyToTerminalSolved() > 0) {
-                continue;
-            }
-
             if (MostVisitedEdge == nullptr || ChildVisits > MostVisitedCount) {
                 MostVisitedCount = ChildVisits;
                 MostVisitedEdge = E;
+            }
+        }
+
+        // Pruning a drawn move from PUCT must not cost us the draw at play.
+        if (DrawEdge != nullptr) {
+            if (MostVisitedCount == 0) {
+                return DrawEdge;
+            }
+            const auto S = MostVisitedEdge->getTarget()->getSearchStats();
+            if (S.scoreSumFromParent(SideDrawValue) <=
+                (double)S.Visits * SideDrawValue) {
+                return DrawEdge;
             }
         }
 
@@ -420,6 +479,12 @@ struct Node {
     // allocation can leave a hole in this range.
     std::atomic<uint16_t> ExpandedEnd;
     lock::SpinLock BackupLock;
+    core::RepetitionStatus Repetition;
+    // Max over solved edges needs only the presence of a win or a draw.
+    enum : uint8_t { DrawingMove = 1, WinningMove = 2 };
+    std::atomic<uint8_t> SolvedMoves{0};
+    // Once solved, a zero ply is a draw. Its sign gives the winner otherwise.
+    std::atomic<bool> Solved{false};
     Pointer<Edge> Edges;
 
     // Variables updated in search iteration.
@@ -429,16 +494,15 @@ struct Node {
     std::atomic<double> DrawRateAccumulated;
     std::atomic<int16_t> PlyToTerminalSolved;
 
-    // Raw outputs of the evaluation function. WinRatePredicted is
-    // P(win | not draw), not the neutral expected score accumulated above.
-    float WinRatePredicted;
-    float DrawRatePredicted;
-
     // MoveNone is unsearched, MoveNull is claimed, and MoveInvalid means
     // the bounded search finished without a proof. A mating move is final.
     std::atomic<uint16_t> SolverMove;
 
-    core::RepetitionStatus Repetition;
+    // Raw outputs of the evaluation function. WinRatePredicted is
+    // P(win | not draw), not the neutral expected score accumulated above.
+    float WinRatePredicted;
+    float DrawRatePredicted;
+    float SideDrawValue = 0.5f;
 };
 
 static_assert(sizeof(Node) == 64, "Node must fit in one 64-byte cache line");

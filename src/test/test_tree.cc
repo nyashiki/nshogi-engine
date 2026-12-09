@@ -161,6 +161,24 @@ TEST_F(SearchTree, EqualVisitsKeepPriorOrder) {
     EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[0]);
 }
 
+TEST_F(SearchTree, MostVisitedChallengerMustBeatTheKnownDraw) {
+    auto* Root = expandRoot(Initial);
+    Root->setDrawValue(0.75f);
+    auto* Draw = addChild(Root, 1, 1);
+    Draw->setSolvedDraw();
+    auto* Challenger = addChild(Root, 0, 0);
+    EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[1]);
+    for (int I = 0; I < 10; ++I) {
+        // From the parent, a 75% chance of winning ties the draw.
+        Challenger->updateAncestors<false>(0.25f, 0.0f);
+    }
+    EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[1]);
+    Challenger->updateAncestors<false>(0.0f, 0.25f);
+    Challenger->incrementVirtualLoss();
+    EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[0]);
+    Challenger->decrementVirtualLoss();
+}
+
 TEST_F(SearchTree, AllProvenLossesStillReturnAMove) {
     auto* Root = expandRoot(Initial);
     for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {

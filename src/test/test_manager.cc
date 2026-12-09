@@ -346,6 +346,40 @@ TEST(Manager, NextLimitIsAppliedOnlyAfterPonderingStops) {
     }
 }
 
+TEST(Manager, ChangedMaxPlyReopensAPreviouslyDrawnChild) {
+    ContextManager C;
+    configure(C, false);
+    std::promise<core::Move32> First, Second;
+    mcts::Manager Manager(C.getContext(), std::make_shared<SilentLogger>());
+    auto State = core::StateBuilder::getInitialState();
+    core::StateConfig Config;
+    Config.MaxPly = State.getPly() + 1;
+    Limit Lim;
+    Lim.NumNodes = 800;
+    auto FirstMove = First.get_future();
+    Manager.thinkNextMove(
+        State, Config, Lim, [&](auto M) { First.set_value(M); },
+        [](auto* Tree) {
+            auto* Root = Tree->getRoot();
+            EXPECT_TRUE(Root->isSolvedDraw());
+            EXPECT_EQ(Root->getVisitsAndVirtualLoss(),
+                      1U + Root->getNumChildren());
+        });
+    ASSERT_EQ(FirstMove.wait_for(5s), std::future_status::ready);
+    State.doMove(FirstMove.get());
+    Config.MaxPly += 20;
+    Lim.NumNodes = 8;
+    auto SecondMove = Second.get_future();
+    Manager.thinkNextMove(
+        State, Config, Lim, [&](auto M) { Second.set_value(M); },
+        [](auto* Tree) {
+            EXPECT_FALSE(Tree->getRoot()->isSolved());
+            EXPECT_LT(Tree->getRoot()->getDrawRatePredicted(), 1.0f);
+        });
+    ASSERT_EQ(SecondMove.wait_for(5s), std::future_status::ready);
+    EXPECT_TRUE(isLegal(State, SecondMove.get()));
+}
+
 TEST(Manager, TerminalRepliesDoNotAdvanceThePosition) {
     ContextManager C;
     configure(C, true);

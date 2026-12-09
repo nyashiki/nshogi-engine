@@ -70,16 +70,10 @@ class SearchWorker : public worker::Worker {
     bool doTask() override;
 
     Node* collectOneLeaf();
-    int16_t expandLeaf(Node*);
     // The caller owns the node's mate-search reservation.
     void searchForMate(Node*);
 
     void evaluateByRule(Node*);
-
-    void immediateUpdateByWin(Node*);
-    void immediateUpdateByLoss(Node*);
-    void immediateUpdateByDraw(Node*);
-    void immediateUpdate(Node*);
 
     Edge* computeUCBMaxEdge(Node*, uint16_t NumChildren, uint64_t PriorCounts,
                             bool regardNotVisitedWin,

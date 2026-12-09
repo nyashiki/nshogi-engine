@@ -31,6 +31,34 @@ void cancelVirtualLoss(Node* N) {
     } while (N != nullptr);
 }
 
+core::RepetitionStatus terminalRepetition(const core::State& State) {
+    using Status = core::RepetitionStatus;
+    const auto Strict = State.getRepetitionStatus(true);
+    if (Strict != Status::WinRepetition && Strict != Status::LossRepetition) {
+        return Strict == Status::Repetition ? Strict : Status::NoRepetition;
+    }
+    // The library's continuous-check shortcut can fire before the fourth
+    // occurrence. Verify the repetitions and checks across the whole cycle.
+    auto History = State.clone();
+    bool AlwaysInCheck[2] = {true, true};
+    unsigned Occurrences = 1;
+    while (History.getPly(false) != 0) {
+        AlwaysInCheck[History.getSideToMove()] &= History.isInCheck();
+        History.undoMove();
+        if (History.getHash() == State.getHash() &&
+            History.getPosition().equals(State.getPosition()) &&
+            ++Occurrences == 4) {
+            if (AlwaysInCheck[State.getSideToMove()]) {
+                return Status::WinRepetition;
+            }
+            return AlwaysInCheck[~State.getSideToMove()]
+                       ? Status::LossRepetition
+                       : Status::Repetition;
+        }
+    }
+    return Status::NoRepetition;
+}
+
 } // namespace
 
 SearchWorker::SearchWorker(bool CheckmateSearchEnabled,
@@ -121,52 +149,26 @@ Node* SearchWorker::collectOneLeaf() {
             CurrentNode->incrementVirtualLoss();
         const uint64_t Visits = VisitsAndVirtualLossOld & Node::VisitMask;
 
+        // The node may already be claimed or have been solved since selection.
+        if ((Visits == 0 && VisitsAndVirtualLossOld != 0) ||
+            CurrentNode->isSolved()) {
+            cancelVirtualLoss(CurrentNode);
+            return nullptr;
+        }
         if (Visits == 0) {
-            if (VisitsAndVirtualLossOld == 0) {
-                return CurrentNode;
-            } else {
-                // Another thread has collected this leaf node,
-                // so there is nothing to do here.
-                cancelVirtualLoss(CurrentNode);
-                return nullptr;
-            }
+            return CurrentNode;
         }
 
         const uint16_t NumChildren = CurrentNode->getNumChildren();
 
-        // If the number of visits of the node is larger than zero and
-        // the number of children of it is zero, the state is a terminal state
-        // and therefore the node is a leaf node.
-        if (Visits > 0 && NumChildren == 0) {
-            break;
-        }
-
-        // If the state is a repetition state, we regard the node as a leaf
-        // node. But when the node is the root node, we don't so that the search
-        // can proceed to have the children of the root in the tree.
-        if (CurrentNode != RootNode &&
-            CurrentNode->getRepetitionStatus() !=
-                core::RepetitionStatus::NoRepetition) {
-            break;
-        }
-
-        // If the ply of the state is equal to (or greater than) the max ply,
-        // the game result is draw.
-        if (State->getPly() >= Config.MaxPly) {
-            break;
-        }
-
-        // If `getPlyToTerminalSolved()` returns a non-zero value,
-        // it means the game theoretical value has already been solved and
-        // therefore we don't have to search this node furthermore.
-        if (CurrentNode->getPlyToTerminalSolved() != 0) {
-            break;
+        // A heuristic repetition is evaluated without expanding any moves.
+        if (NumChildren == 0) {
+            return CurrentNode;
         }
 
         Edge* E = computeUCBMaxEdge(CurrentNode, NumChildren,
                                     VisitsAndVirtualLossOld, false, RetryEdge);
-        // computeUCBMaxEdge() can return nullptr if many threads reaches on the
-        // same leaf node.
+        // No descent is needed after a proof or while the best edge is pending.
         if (E == nullptr) {
             PStat->incrementNumNullUCBMaxEdge();
             cancelVirtualLoss(CurrentNode);
@@ -208,55 +210,6 @@ Node* SearchWorker::collectOneLeaf() {
 
         CurrentNode = Target;
     }
-
-    return CurrentNode;
-}
-
-int16_t SearchWorker::expandLeaf(Node* LeafNode) {
-    const auto Moves = core::MoveGenerator::generateLegalMoves(*State);
-    const uint16_t NumMoves = (uint16_t)Moves.size();
-
-    if (NumMoves == 0) {
-        return 0;
-    }
-
-    return LeafNode->expand(Moves, EA);
-}
-
-void SearchWorker::immediateUpdateByWin(Node* LeafNode) {
-    LeafNode->setEvaluation(nullptr, 1.0f, 0.0f);
-    LeafNode->setPlyToTerminalSolved(1);
-    LeafNode->updateAncestors(1.0f, 0.0f);
-}
-
-void SearchWorker::immediateUpdateByLoss(Node* LeafNode) {
-    LeafNode->setEvaluation(nullptr, 0.0f, 0.0f);
-    LeafNode->setPlyToTerminalSolved(-1);
-    LeafNode->updateAncestors(0.0f, 0.0f);
-}
-
-void SearchWorker::immediateUpdateByDraw(Node* LeafNode) {
-    LeafNode->setEvaluation(nullptr, 0.5f, 1.0f);
-    LeafNode->updateAncestors(0.5f, 1.0f);
-}
-
-void SearchWorker::immediateUpdate(Node* LeafNode) {
-    float WinRate = LeafNode->getWinRatePredicted();
-    float DrawRate = LeafNode->getDrawRatePredicted();
-
-    const auto RS = LeafNode->getRepetitionStatus();
-    if (RS == core::RepetitionStatus::NoRepetition) {
-        const auto PlyToTerminal = LeafNode->getPlyToTerminalSolved();
-        if (PlyToTerminal > 0) {
-            WinRate = 1.0;
-            DrawRate = 0.0;
-        } else if (PlyToTerminal < 0) {
-            WinRate = 0.0;
-            DrawRate = 0.0;
-        }
-    }
-
-    LeafNode->updateAncestors(WinRate, DrawRate);
 }
 
 void SearchWorker::searchForMate(Node* N) {
@@ -297,8 +250,13 @@ Edge* SearchWorker::selectEdge(Node* N, uint16_t NumChildren,
                                uint64_t PriorCounts, bool regardNotVisitedWin,
                                const Edge* RetryEdge) {
     assert(NumChildren > 0);
-    if (MyCheckmateSearchEnabled && N->tryStartMateSearch()) {
-        searchForMate(N);
+    if (MyCheckmateSearchEnabled) {
+        if (N->tryStartMateSearch()) {
+            searchForMate(N);
+        }
+        if (N->isSolved()) {
+            return nullptr;
+        }
     }
 
     // The reservation RMW already returned a coherent N excluding ourselves.
@@ -349,25 +307,35 @@ Edge* SearchWorker::selectEdge(Node* N, uint16_t NumChildren,
     Edge* UCBMaxEdge = nullptr;
     const Edge* BlockedEdge = nullptr;
     double UCBMaxValue = std::numeric_limits<double>::lowest();
-    bool IsAllTargetLoss = true;
+    bool AllSolved = true;
     bool HasAllocationFailure = false;
-    int32_t WinTargetPlyMin = 10000;
-    int32_t LossTargetPlyMax = 0;
-
-    Edge* ShortestWinEdge = nullptr;
-    Edge* LongestLossEdge = nullptr;
+    int32_t ShortestWin = std::numeric_limits<int32_t>::max();
+    int32_t LongestLoss = 0;
+    bool HasDraw = false;
 
     for (uint16_t I = 0; I < NumChildren; ++I) {
         auto* const Edge = &N->getEdge()[I];
         auto* const Child = Edge->getTarget();
-        if constexpr (SkipAllocationFailures) {
-            if (Child && AllocationFailures.contains(Child) &&
-                Child->getPlyToTerminalSolved() == 0) {
-                HasAllocationFailure = true;
+        if (Child != nullptr) {
+            if (Child->isSolved()) {
+                const int32_t Ply = Child->getPlyToTerminalSolved();
+                if (Ply < 0) {
+                    ShortestWin = std::min(ShortestWin, -Ply);
+                } else if (Ply > 0) {
+                    LongestLoss = std::max(LongestLoss, Ply);
+                } else {
+                    HasDraw = true;
+                }
                 continue;
             }
+            if constexpr (SkipAllocationFailures) {
+                if (AllocationFailures.contains(Child)) {
+                    HasAllocationFailure = true;
+                    continue;
+                }
+            }
         }
-
+        AllSolved = false;
         const auto Stats =
             Child ? Child->getSearchStats() : Node::SearchStats{};
         if (Stats.Visits == 0) {
@@ -376,7 +344,6 @@ Edge* SearchWorker::selectEdge(Node* N, uint16_t NumChildren,
             // when an evaluation was cancelled and it is available again.
             const uint64_t Pending = Child ? Stats.VirtualLoss
                                            : (Edge->isExpanding() ? 1U : 0U);
-            IsAllTargetLoss = false;
             double UCBValue = Const * Edge->getProbability();
             if (Pending != 0) {
                 PStat->incrementNumBeingExtractedChildren();
@@ -401,47 +368,6 @@ Edge* SearchWorker::selectEdge(Node* N, uint16_t NumChildren,
             continue;
         }
 
-        const int32_t PlyToTerminal =
-            static_cast<int32_t>(Child->getPlyToTerminalSolved());
-        if (PlyToTerminal > 0) {
-            // If `PlyToTerminal` of a child is larger than zero,
-            // it means the child is a win state from the perspective of
-            // the side to move of the child state. Therefore, if we choose
-            // this child, we will lose the game. When losing, one of the
-            // best moves is a move that has longest sequence of moves to a
-            // terminal.
-            if (PlyToTerminal > LossTargetPlyMax) {
-                LongestLossEdge = Edge;
-                LossTargetPlyMax = PlyToTerminal;
-            }
-            continue;
-        }
-
-        IsAllTargetLoss = false;
-
-        if (PlyToTerminal < 0) {
-            const int32_t NegativePlyToTerminal = -PlyToTerminal;
-
-            // If `PlyToTerminal` of a child is less than zero,
-            // it means the child is a loss state from the perspective of
-            // the side to move of the child state. Therefore, if we choose
-            // this child, we will win the game. When winning, one of the
-            // best moves is a move that has shortest sequence of moves to a
-            // terminal.
-            if (NegativePlyToTerminal < WinTargetPlyMin) {
-                ShortestWinEdge = Edge;
-                WinTargetPlyMin = NegativePlyToTerminal;
-            }
-            continue;
-        }
-
-        // Since we already have at least one winning edge,
-        // if the current searching edge is not a winning edge, we don't have to
-        // search it so `continue` here.
-        if (ShortestWinEdge != nullptr) {
-            continue;
-        }
-
         const double UCBValue =
             Stats.scoreFromParent(DrawValue) +
             Const * Edge->getProbability() /
@@ -453,16 +379,15 @@ Edge* SearchWorker::selectEdge(Node* N, uint16_t NumChildren,
         }
     }
 
-    if (ShortestWinEdge != nullptr) {
-        N->setPlyToTerminalSolved(static_cast<int16_t>(WinTargetPlyMin + 1));
-        return ShortestWinEdge;
+    if (ShortestWin != std::numeric_limits<int32_t>::max()) {
+        N->setPlyToTerminalSolved(static_cast<int16_t>(std::min(
+            ShortestWin + 1, (int32_t)std::numeric_limits<int16_t>::max())));
+        return nullptr;
     }
-
-    if (IsAllTargetLoss) {
+    if (AllSolved) {
         if constexpr (SkipAllocationFailures) {
             if (HasAllocationFailure) {
-                // Every remaining move is a proven loss or could not be
-                // expanded. One entry for this subtree replaces its children.
+                // Failed allocations leave the outcome unknown.
                 for (uint16_t I = 0; I < NumChildren; ++I) {
                     AllocationFailures.erase(N->getEdge()[I].getTarget());
                 }
@@ -470,8 +395,12 @@ Edge* SearchWorker::selectEdge(Node* N, uint16_t NumChildren,
                 return nullptr;
             }
         }
-        N->setPlyToTerminalSolved(static_cast<int16_t>(-LossTargetPlyMax - 1));
-        return LongestLossEdge;
+        if (HasDraw) {
+            N->setSolvedDraw();
+        } else {
+            N->setPlyToTerminalSolved(static_cast<int16_t>(-LongestLoss - 1));
+        }
+        return nullptr;
     }
 
     if (UCBMaxEdge == nullptr) {
@@ -518,74 +447,71 @@ bool SearchWorker::doTask() {
     }
     ConsecutiveNullLeaves = 0;
 
-    const uint64_t NumVisitsAndVirtualLoss =
-        LeafNode->getVisitsAndVirtualLoss();
-    const uint64_t NumVisits = NumVisitsAndVirtualLoss & Node::VisitMask;
-
-    // The collected leaf node has been already evaluated.
-    // This occurs when another thread has evaluated the leaf node,
-    // the solver has solved the leaf node, or the leaf node is
-    // game's terminal node (e.g., repetition).
-    if (NumVisits > 0) {
-        immediateUpdate(LeafNode);
+    if ((LeafNode->getVisitsAndVirtualLoss() & Node::VisitMask) != 0) {
+        LeafNode->updateAncestors(LeafNode->getWinRatePredicted(),
+                                  LeafNode->getDrawRatePredicted());
         PStat->incrementNumNonLeaf();
         return false;
     }
 
-    // Check repetition.
+    LeafNode->setDrawValue(State->getSideToMove() == core::Black
+                               ? Config.BlackDrawValue
+                               : Config.WhiteDrawValue);
+
+    // Only rule-terminal repetitions become alternatives for later backups.
     if (LeafNode != RootNode) {
         const auto RS = State->getRepetitionStatus();
-        LeafNode->setRepetitionStatus(RS);
-        if (RS == core::RepetitionStatus::WinRepetition ||
-            RS == core::RepetitionStatus::SuperiorRepetition) {
-            immediateUpdateByWin(LeafNode);
-            PStat->incrementNumRepetition();
-            return false;
-        } else if (RS == core::RepetitionStatus::LossRepetition ||
-                   RS == core::RepetitionStatus::InferiorRepetition) {
-            immediateUpdateByLoss(LeafNode);
-            PStat->incrementNumRepetition();
-            return false;
-        } else if (RS == core::RepetitionStatus::Repetition) {
-            immediateUpdateByDraw(LeafNode);
-            PStat->incrementNumRepetition();
-            return false;
+        if (RS != core::RepetitionStatus::NoRepetition) {
+            const auto Strict = terminalRepetition(*State);
+            const bool Proven = Strict != core::RepetitionStatus::NoRepetition;
+            if (Proven || State->getPly() < Config.MaxPly) {
+                const auto Status = Proven ? Strict : RS;
+                const bool Draw = Status == core::RepetitionStatus::Repetition;
+                const bool Win =
+                    Status == core::RepetitionStatus::WinRepetition ||
+                    Status == core::RepetitionStatus::SuperiorRepetition;
+                LeafNode->setRepetitionStatus(Status);
+                LeafNode->updateTerminal(Draw ? 0.5f : (float)Win, (float)Draw,
+                                         Proven);
+                PStat->incrementNumRepetition();
+                return false;
+            }
         }
     }
 
-    const int16_t NumMoves = expandLeaf(LeafNode);
-    if (NumMoves == 0) {
+    // Resolving a node from all its children requires every legal reply.
+    const auto Moves = core::MoveGenerator::generateLegalMoves<false>(*State);
+    if (Moves.size() == 0) {
         PStat->incrementNumCheckmate();
 
         // A pawn drop that leaves no replies is a foul only if it gave check.
-        if (State->isLastMoveDroppingAPawn() && State->isInCheck()) {
-            immediateUpdateByWin(LeafNode);
-        } else {
-            immediateUpdateByLoss(LeafNode);
-        }
+        const bool PawnDropMate =
+            State->isLastMoveDroppingAPawn() && State->isInCheck();
+        LeafNode->updateTerminal(PawnDropMate ? 1.0f : 0.0f, 0.0f, true);
         return false;
     }
 
-    // This occurs when there is no available memory for edges.
-    if (NumMoves == -1) {
-        assert(LeafNode->getEdge() == nullptr);
-        recordAllocationFailure(LeafNode);
-        cancelVirtualLoss(LeafNode);
-        PStat->incrementNumFailedToAllocateEdge();
-        return false;
-    }
-
-    // Check delaration.
-    if (State->canDeclare()) {
-        immediateUpdateByWin(LeafNode);
+    // Check declaration.
+    if ((Config.Rule & core::ER_Declare27) != 0 && State->canDeclare()) {
+        LeafNode->updateTerminal(1.0f, 0.0f, true);
         PStat->incrementNumCanDeclare();
         return false;
     }
 
     // Check the number of plies.
     if (State->getPly() >= Config.MaxPly) {
-        immediateUpdateByDraw(LeafNode);
+        LeafNode->updateTerminal(0.5f, 1.0f, true);
         PStat->incrementNumOverMaxPly();
+        return false;
+    }
+
+    const int16_t NumMoves = LeafNode->expand(Moves, EA);
+    // This occurs when there is no available memory for edges.
+    if (NumMoves == -1) {
+        assert(LeafNode->getEdge() == nullptr);
+        recordAllocationFailure(LeafNode);
+        cancelVirtualLoss(LeafNode);
+        PStat->incrementNumFailedToAllocateEdge();
         return false;
     }
 
@@ -770,6 +696,9 @@ logger::PVLog SearchWorkerMaster::getPVLog() const {
     } else if (Log.SolvedGameEndPly < 0) {
         Log.ExpectedScore = 0.0;
         Log.DrawRate = 0.0;
+    } else if (N->isSolvedDraw()) {
+        Log.ExpectedScore = 0.5;
+        Log.DrawRate = 1.0;
     } else {
         if (Stats.Visits > 0) {
             Log.ExpectedScore = Stats.ExpectedScoreSum / (double)Stats.Visits;
@@ -817,7 +746,7 @@ void SearchWorkerMaster::dumpPVLog(uint64_t Elapsed) const {
 }
 
 bool SearchWorkerMaster::isRootSolved() const {
-    return RootNode->getPlyToTerminalSolved() != 0;
+    return RootNode->isSolved();
 }
 
 bool SearchWorkerMaster::checkNodeLimit() const {

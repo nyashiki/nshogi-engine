@@ -111,6 +111,8 @@ struct Edge {
     std::atomic<bool> Expanding;
 };
 
+static_assert(sizeof(Edge) == 16, "Edge must fit in 16 bytes");
+
 } // namespace mcts
 } // namespace engine
 } // namespace nshogi

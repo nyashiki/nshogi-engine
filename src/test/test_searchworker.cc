@@ -27,6 +27,7 @@
 #include <initializer_list>
 #include <limits>
 #include <thread>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -142,6 +143,123 @@ TEST_F(UCBSelection, SideWithoutMovesWinsOnlyAfterCheckingPawnDrop) {
         EXPECT_FLOAT_EQ(Root->getWinRatePredicted(),
                         SideToMoveWins ? 1.0f : 0.0f);
         EXPECT_FLOAT_EQ(Root->getDrawRatePredicted(), 0.0f);
+    }
+}
+
+TEST_F(UCBSelection, ProvenDrawsLeaveTheBudgetForTheOnlyWinningMove) {
+    auto State = io::sfen::StateBuilder::newState(
+        "1k1BnR2l/l1ps2+P2/p1gP1p3/1pn2g2p/P1K3GS1/3g4P/4+n1s2/4+p4/"
+        "L4P2L w RBSN6Pp 316 moves 3g2f 2e3d 2f3g 3d2e");
+    const core::Move16 Mate(
+        io::sfen::sfenToMove32(State.getPosition(), "5a6c"));
+    auto* Root = Tree.updateRoot(State, false);
+    Config.MaxPly = State.getPly() + 1;
+    Worker.updateRoot(State, Config, Root);
+    Root->expand(core::MoveGenerator::generateLegalMoves<false>(State),
+                 &Allocator);
+    for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
+        auto& E = Root->getEdge()[I];
+        E.setProbability(E.getMove() == Mate ? 0.0001f : 0.015f);
+    }
+    Root->sort();
+    Root->updateAncestors<false>(0.5f, 0.0f);
+    for (int I = 1; I < 800 && !Root->isSolved(); ++I) {
+        Worker.doTask();
+    }
+    EXPECT_GT(Root->getPlyToTerminalSolved(), 0);
+    EXPECT_EQ(Root->mostPromisingEdge()->getMove(), Mate);
+    for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
+        auto& E = Root->getEdge()[I];
+        const auto* Child = E.getTarget();
+        ASSERT_NE(Child, nullptr);
+        EXPECT_EQ(Child->getVisitsAndVirtualLoss(), 1U);
+        EXPECT_EQ(Child->isSolvedDraw(), E.getMove() != Mate);
+    }
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 1U + Root->getNumChildren());
+}
+
+TEST_F(UCBSelection, AllDrawsAreSolvedWithoutSpendingTheRemainingBudget) {
+    auto* Root = makeRoot();
+    Config.MaxPly = Initial.getPly() + 1;
+    Worker.updateRoot(Initial, Config, Root);
+    for (int I = 1; I < 800 && !Root->isSolved(); ++I) {
+        Worker.doTask();
+    }
+    ASSERT_TRUE(Root->isSolvedDraw());
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 1U + Root->getNumChildren());
+    EXPECT_EQ(Root->getDrawRateAccumulated(), Root->getNumChildren());
+    EXPECT_TRUE(Root->mostPromisingEdge()->getTarget()->isSolvedDraw());
+}
+
+TEST_F(UCBSelection, PendingOrPredictedDrawIsStillSearchable) {
+    auto State = io::sfen::StateBuilder::newState(
+        "8k/9/9/8R/9/9/9/9/K8 w R2B4G4S4N4L18P 1");
+    auto* Root = Tree.updateRoot(State, false);
+    Worker.updateRoot(State, Config, Root);
+    ASSERT_EQ(
+        Root->expand(core::MoveGenerator::generateLegalMoves<false>(State),
+                     &Allocator),
+        2);
+    const float Policy[] = {0.9f, 0.1f};
+    Root->setEvaluation(Policy, 0.5f, 0.0f);
+    Root->updateAncestors<false>(0.5f, 0.0f);
+    auto* Draw = Worker.collectOneLeaf();
+    ASSERT_NE(Draw, nullptr);
+    Draw->updateTerminal(0.5f, 1.0f, true);
+    Worker.updateRoot(State, Config, Root);
+    auto* Pending = Worker.collectOneLeaf();
+    ASSERT_EQ(Pending, Root->getEdge()[1].getTarget());
+    ASSERT_NE(Pending, nullptr);
+    Worker.updateRoot(State, Config, Root);
+    EXPECT_EQ(Worker.select(Root), nullptr);
+    EXPECT_FALSE(Root->isSolved());
+    Pending->updateAncestors(0.5f, 1.0f);
+    EXPECT_EQ(Worker.select(Root), &Root->getEdge()[1]);
+    EXPECT_EQ(Draw->getVisitsAndVirtualLoss(), 1U);
+}
+
+TEST_F(UCBSelection, OnlyRuleTerminalRepetitionsAreProven) {
+    const std::string Cycle = " 5i6h 5a6b 6h5i 6b5a";
+    const std::string Checks =
+        "l1R3Rnk/4K1spl/2ngsg1P1/pp4P1p/3PB4/"
+        "P4p2P/2N1P1s2/2+b2S3/L4+p2L w 2G2Pn4p 96 moves "
+        "4c4b 5b6a 6c6b 6a5a 6b5b 5a6a 5b6b 6a5a 6b5b 5a6a 5b6b";
+    for (const auto& [Sfen, Draw, Win] :
+         std::vector<std::tuple<std::string, bool, bool>>{
+             {"startpos moves" + Cycle, false, false},
+             {"startpos moves" + Cycle + Cycle + Cycle, true, false},
+             {Checks, false, false},
+             {Checks + " 6a5a 6b5b 5a6a 5b6b", false, true}}) {
+        SCOPED_TRACE(Sfen);
+        auto State = io::sfen::StateBuilder::newState(Sfen);
+        const core::Move16 Last(State.getLastMove());
+        State.undoMove();
+        auto* Root = Tree.updateRoot(State, false);
+        Worker.updateRoot(State, Config, Root);
+        Root->expand(core::MoveGenerator::generateLegalMoves(State),
+                     &Allocator);
+        for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
+            auto& E = Root->getEdge()[I];
+            E.setProbability(E.getMove() == Last ? 1.0f : 0.0f);
+        }
+        Root->sort();
+        Root->updateAncestors<false>(0.5f, 0.0f);
+        Worker.doTask();
+        const auto* Leaf = Root->getEdge()[0].getTarget();
+        ASSERT_NE(Leaf, nullptr);
+        EXPECT_EQ(Leaf->isSolvedDraw(), Draw);
+        EXPECT_EQ(Leaf->getPlyToTerminalSolved(), Win ? 1 : 0);
+        if (!Draw && !Win) {
+            Worker.doTask();
+            EXPECT_EQ(Leaf->getVisitsAndVirtualLoss(), 2U);
+            EXPECT_DOUBLE_EQ(Leaf->getDrawRateAccumulated(),
+                             2.0 * Leaf->getDrawRatePredicted());
+        }
+        const double Before = Root->getDrawRateAccumulated();
+        mcts::Node Other(Root);
+        Other.updateAncestors<false>(1.0f, 0.0f);
+        EXPECT_DOUBLE_EQ(Root->getDrawRateAccumulated() - Before,
+                         Draw ? 1.0 : 0.0);
     }
 }
 
@@ -490,8 +608,9 @@ TEST_F(UCBSelection, ProvenWinAfterAnUnvisitedMoveIsConsidered) {
     N->setPlyToTerminalSolved(-3);
     Root->publishChild(&Root->getEdge()[2], std::move(Child));
     N->updateAncestors<false>(0.0f, 0.0f);
-    EXPECT_EQ(Worker.select(Root), &Root->getEdge()[2]);
+    EXPECT_EQ(Worker.select(Root), nullptr);
     EXPECT_EQ(Root->getPlyToTerminalSolved(), 4);
+    EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[2]);
 }
 
 TEST_F(UCBSelection, PendingChildAfterAnUnvisitedMoveIsSkipped) {
@@ -662,7 +781,7 @@ TEST_P(MateSearchEntry, PublishesMatingMoveAndDistanceOnce) {
     (SolveOnEnqueue ? Solver : NonSolver).doTask();
     EXPECT_EQ(Stat.numSolverWorked(), SolveOnEnqueue ? 1U : 0U);
     ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Root));
-    ASSERT_NE(Solver.select(Root), nullptr);
+    EXPECT_EQ(Solver.select(Root), nullptr);
 
     EXPECT_EQ(Stat.numSolverWorked(), 1U);
     const core::Move16 Mate(
@@ -971,7 +1090,7 @@ TEST_F(SlabExpansion, TriesOtherMovesAndReturnsToThePreferredMove) {
     void* Pin = Edges.malloc(sizeof(mcts::Edge));
     ASSERT_NE(Slot35, nullptr);
     ASSERT_NE(Pin, nullptr);
-    // The first two moves need 37 and 36 edges. Only the third fits.
+    // The first two moves need more than 35 edges. Only the third fits.
     Worker.doTask();
     Worker.doTask();
     ASSERT_EQ(Stat.numFailedToAllocateEdge(), 2U);
@@ -985,7 +1104,7 @@ TEST_F(SlabExpansion, TriesOtherMovesAndReturnsToThePreferredMove) {
     Worker.doTask();
     auto* Top = Root->getEdge()[0].getTarget();
     ASSERT_NE(Top, nullptr);
-    ASSERT_EQ(Top->getNumChildren(), 37);
+    ASSERT_EQ(Top->getNumChildren(), 39);
     ASSERT_NO_FATAL_FAILURE(feed(Top));
     EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 3U);
     EXPECT_EQ(Stat.numFailedToAllocateEdge(), 2U);
@@ -1009,6 +1128,21 @@ TEST_F(SlabExpansion, FullyBlockedSubtreeLeavesOtherRootMovesAvailable) {
     EXPECT_EQ(First->getPlyToTerminalSolved(), 0);
     EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 3U);
     EXPECT_EQ(Root->getPlyToTerminalSolved(), 0);
+}
+
+TEST_F(SlabExpansion, ADrawAndAnAllocationFailureDoNotProveADraw) {
+    const auto State = io::sfen::StateBuilder::newState(
+        "8k/9/9/8R/9/9/9/9/K8 w R2B4G4S4N4L18P 1");
+    start(State, 1, {{"1a2a", 1.0f}});
+    auto* Draw = Worker.collectOneLeaf();
+    ASSERT_NE(Draw, nullptr);
+    Draw->updateTerminal(0.5f, 1.0f, true);
+    for (int I = 0; I < 8 && !Worker.edgeMemoryExhausted(); ++I) {
+        Worker.doTask();
+    }
+    EXPECT_TRUE(Worker.edgeMemoryExhausted());
+    EXPECT_FALSE(Root->isSolved());
+    EXPECT_EQ(Root->mostPromisingEdge()->getTarget(), Draw);
 }
 
 TEST_F(SlabExpansion, ExhaustionStopsANodeLimitedSearchAndReclaimedSpaceWorks) {

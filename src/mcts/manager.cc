@@ -95,6 +95,10 @@ void Manager::thinkNextMove(const core::State& State,
             Status = ManagerStatus::Busy;
         }
         CurrentState = std::make_unique<core::State>(State.clone());
+        ReuseTree = StateConfig && StateConfig->MaxPly == Config.MaxPly &&
+                    StateConfig->Rule == Config.Rule &&
+                    StateConfig->BlackDrawValue == Config.BlackDrawValue &&
+                    StateConfig->WhiteDrawValue == Config.WhiteDrawValue;
         StateConfig = std::make_unique<core::StateConfig>(Config);
         BestMoveCallback = Callback;
         STCallback = SearchTreeCallback;
@@ -278,7 +282,7 @@ void Manager::doSupervisorWork(bool CallCallback) {
     Stat.reset();
 
     // Setup the state to think.
-    Node* RootNode = SearchTree->updateRoot(*CurrentState);
+    Node* RootNode = SearchTree->updateRoot(*CurrentState, ReuseTree);
 
     core::Move32 BestMove = core::Move32::MoveNone();
 
@@ -399,7 +403,7 @@ void Manager::doSupervisorWork(bool CallCallback) {
             PContext->isPonderingEnabled() && !BestMove.isNone() &&
             !BestMove.isWin() && !checkMemoryBudgetForPondering()) {
             Node* RootNodePondering = SearchTree->getRoot();
-            if (RootNodePondering->getPlyToTerminalSolved() == 0) {
+            if (!RootNodePondering->isSolved()) {
                 Status = ManagerStatus::Pondering;
 
                 SWorkerMaster->setLimit(NoLimit);
