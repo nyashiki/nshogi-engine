@@ -104,7 +104,8 @@ void EvaluationWorker::initializationTask() {
 }
 
 bool EvaluationWorker::doTask() {
-    getBatch();
+    // Search workers can compare tracked inputs until finishBatch() returns.
+    auto TrackedFeatures = getBatch();
 
     if (BatchCount == 0) {
         // As the batch size is zero, there is no task to do. Sleep until
@@ -114,6 +115,12 @@ bool EvaluationWorker::doTask() {
     }
 
     auto B = doInference();
+    if (!TrackedFeatures.empty()) {
+        const auto Shared = EQueue->finishBatch(*B);
+        if (Shared != 0) {
+            PStat->addPendingCacheHits(Shared);
+        }
+    }
     addToFeedQueue(std::move(B));
 
     BatchCount = 0;
@@ -123,18 +130,19 @@ bool EvaluationWorker::doTask() {
     return true;
 }
 
-void EvaluationWorker::getBatch() {
+std::vector<global_config::FeatureType> EvaluationWorker::getBatch() {
     assert(BatchCount == 0);
-    auto Elements = EQueue->get(BatchSizeMax, &BatchHasPending);
+    bool HasPending;
+    auto Elements = EQueue->get(BatchSizeMax, &HasPending);
 
     auto SideToMoves = std::move(std::get<0>(Elements));
 
     if (SideToMoves.size() == 0) {
-        return;
+        return {};
     }
 
     auto Nodes = std::move(std::get<1>(Elements));
-    auto& Features = std::get<2>(Elements);
+    auto FeatureStacks = std::move(std::get<2>(Elements));
     auto Hashes = std::move(std::get<3>(Elements));
 
     for (std::size_t I = 0; I < SideToMoves.size(); ++I) {
@@ -145,14 +153,15 @@ void EvaluationWorker::getBatch() {
         std::memcpy(
             static_cast<void*>(Evaluator->getFeatureBitboards() +
                                BatchCount * global_config::FeatureType::size()),
-            Features[I].data(),
+            FeatureStacks[I].data(),
             global_config::FeatureType::size() * sizeof(ml::FeatureBitboard));
 
         ++BatchCount;
     }
-    if (BatchHasPending) {
-        PendingFeatures = std::move(Features);
+    if (HasPending) {
+        return FeatureStacks;
     }
+    return {};
 }
 
 std::unique_ptr<Batch> EvaluationWorker::doInference() {
@@ -217,13 +226,6 @@ std::unique_ptr<Batch> EvaluationWorker::doInference() {
         std::move(PolicyOffsets), std::move(LegalPolicies), std::move(WinRates),
         std::move(DrawRates));
 
-    if (BatchHasPending) {
-        const auto Shared = EQueue->finishBatch(*B);
-        if (Shared != 0) {
-            PStat->addPendingCacheHits(Shared);
-        }
-        PendingFeatures.clear();
-    }
     return B;
 }
 

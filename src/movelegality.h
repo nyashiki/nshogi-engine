@@ -16,35 +16,17 @@
 
 namespace nshogi::engine {
 
-inline core::Square checkingPawnDropSquare(const core::State& State) {
-    const auto Side = State.getSideToMove();
-    return State.getKingSquare(~Side) +
-           (Side == core::Black ? core::South : core::North);
-}
-
-inline bool isPawnDropMate(core::State& State, core::Move32 Move) {
-    if (!Move.drop() || Move.pieceType() != core::PTK_Pawn ||
-        Move.to() != checkingPawnDropSquare(State)) {
-        return false;
-    }
-    State.doMove(Move);
-    // An adjacent pawn check can only be evaded by a king move or a capture.
-    const bool Mate =
-        State.isInCheck() &&
-        core::MoveGenerator::generateLegalMoves<false>(State).size() == 0;
-    State.undoMove();
-    return Mate;
-}
-
 // The move generator can include one illegal checking pawn drop. Keep the
 // order of all other moves, since cached policies use that order.
 inline std::span<const core::Move32>
 excludePawnDropMate(core::State& State, core::MoveList& Moves) {
     const auto& Position = State.getPosition();
-    if (Position.getStandCount(Position.sideToMove(), core::PTK_Pawn) == 0) {
+    const auto Side = Position.sideToMove();
+    if (Position.getStandCount(Side, core::PTK_Pawn) == 0) {
         return Moves;
     }
-    const auto Square = checkingPawnDropSquare(State);
+    const auto Square = State.getKingSquare(~Side) +
+                        (Side == core::Black ? core::South : core::North);
     if (!core::checkRange(Square) ||
         Position.pieceOn(Square) != core::PK_Empty) {
         return Moves;
@@ -54,7 +36,16 @@ excludePawnDropMate(core::State& State, core::MoveList& Moves) {
             return M.to() == Square && M.drop() &&
                    M.pieceType() == core::PTK_Pawn;
         });
-    if (It == Moves.end() || !isPawnDropMate(State, *It)) {
+    if (It == Moves.end()) {
+        return Moves;
+    }
+    State.doMove(*It);
+    // An adjacent pawn check can only be evaded by a king move or a capture.
+    const bool Mate =
+        State.isInCheck() &&
+        core::MoveGenerator::generateLegalMoves<false>(State).size() == 0;
+    State.undoMove();
+    if (!Mate) {
         return Moves;
     }
     return {Moves.begin(), std::move(It + 1, Moves.end(), It)};

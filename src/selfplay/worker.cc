@@ -180,6 +180,7 @@ SelfplayPhase Worker::initialize(Frame* F) {
 }
 
 SelfplayPhase Worker::prepareRoot(Frame* F) const {
+    // Update the search tree.
     F->getSearchTree()->updateRoot(*F->getState(), false);
     F->setRootPly(F->getState()->getPly());
     return SelfplayPhase::LeafSelection;
@@ -273,7 +274,6 @@ SelfplayPhase Worker::selectLeaf(Frame* F) const {
 SelfplayPhase Worker::checkTerminal(Frame* F) const {
     // This node has been already evaluated.
     if (F->getNodeToEvaluate()->getVisitsAndVirtualLoss() > 0) {
-        assert(F->getNodeToEvaluate() != F->getSearchTree()->getRoot());
         assert(F->getNodeToEvaluate() != F->getSearchTree()->getRoot());
         return SelfplayPhase::Backpropagation;
     }
@@ -434,17 +434,9 @@ SelfplayPhase Worker::sequentialHalving(Frame* F) const {
             return SelfplayPhase::Transition;
         }
 
-        const auto& IsTarget = F->getIsTarget();
-        const uint64_t Quota = F->getSequentialHalvingPlayouts();
-        assert(Root->getNumChildren() == IsTarget.size());
-        for (std::size_t I = 0; I < IsTarget.size(); ++I) {
-            if (!IsTarget[I]) {
-                continue;
-            }
-            const auto* Child = Root->getEdge()[I].getTarget();
-            if (Child == nullptr || Child->getVisitsAndVirtualLoss() < Quota) {
-                return SelfplayPhase::LeafSelection;
-            }
+        if (pickUpEdgeToExplore(F, F->getState()->getSideToMove(), Root, 0) !=
+            nullptr) {
+            return SelfplayPhase::LeafSelection;
         }
 
         NumActive = executeSequentialHalving(F);
@@ -485,9 +477,8 @@ SelfplayPhase Worker::judge(Frame* F) const {
     }
 
     auto& State = *F->getState();
-    const auto Moves = core::MoveGenerator::generateLegalMoves(State);
-    if (Moves.size() == 0 ||
-        (Moves.size() == 1 && isPawnDropMate(State, Moves[0]))) {
+    auto Moves = core::MoveGenerator::generateLegalMoves(State);
+    if (Moves.size() <= 1 && excludePawnDropMate(State, Moves).empty()) {
         const auto Side = State.getSideToMove();
         F->setWinner(lastMoveWasCheckingPawnDrop(State) ? Side : ~Side);
         return SelfplayPhase::Save;
@@ -619,6 +610,7 @@ template <>
 mcts::Edge* Worker::pickUpEdgeToExplore<true>(Frame* F, core::Color,
                                               mcts::Node* N) const {
     const uint16_t NumChildren = N->getNumChildren();
+    assert(NumChildren == F->getIsTarget().size());
     for (std::size_t I = 0; I < NumChildren; ++I) {
         if (!F->getIsTarget().at(I)) {
             // This edge is disabled (i.e., this node was not
@@ -635,7 +627,6 @@ mcts::Edge* Worker::pickUpEdgeToExplore<true>(Frame* F, core::Color,
         }
     }
 
-    assert(false);
     return nullptr;
 }
 
@@ -787,32 +778,36 @@ int Worker::provenLossPlies(core::State& State, const core::StateConfig& Config,
 std::size_t Worker::sampleTopMMoves(Frame* F) const {
     assert(F->isGumbel());
 
-    auto* Root = F->getSearchTree()->getRoot();
-    auto& IsTarget = F->getIsTarget();
-    const auto NumMoves = Root->getNumChildren();
-    IsTarget.assign(NumMoves, false);
-    std::pair<double, std::size_t> ScoreWithIndex[600];
-    for (std::size_t I = 0; I < NumMoves; ++I) {
-        const auto& Edge = Root->getEdge()[I];
-        ScoreWithIndex[I] = {F->getNoise().at(I) + Edge.getProbability(), I};
-    }
-
+    const auto NumMoves = F->getSearchTree()->getRoot()->getNumChildren();
     // Visit each sampled move at least once. With no child playouts, play
     // the eligible move with the highest perturbed policy.
-    const auto NumTargets = std::min<uint64_t>(
+    const std::size_t NumSort = std::min<uint64_t>(
         {NumMoves, F->getNumSamplingMoves(),
          std::max<uint64_t>(1, F->getNumPlayouts())});
-    if (NumTargets < NumMoves) {
-        std::partial_sort(ScoreWithIndex, ScoreWithIndex + NumTargets,
-                          ScoreWithIndex + NumMoves,
-                          [](const auto& A, const auto& B) {
-                              return A.first > B.first;
-                          });
+    F->getIsTarget().assign(NumMoves, NumSort == NumMoves);
+    if (NumSort == NumMoves) {
+        return NumSort;
     }
-    for (std::size_t I = 0; I < NumTargets; ++I) {
-        IsTarget[ScoreWithIndex[I].second] = true;
+
+    std::pair<double, std::size_t> ScoreWithIndex[600];
+    for (std::size_t I = 0; I < NumMoves; ++I) {
+        mcts::Edge* Edge = &F->getSearchTree()->getRoot()->getEdge()[I];
+
+        ScoreWithIndex[I].first = F->getNoise().at(I) + Edge->getProbability();
+        ScoreWithIndex[I].second = I;
     }
-    return NumTargets;
+
+    // Set top m moves to explore by gumbel noise and policy.
+    std::partial_sort(ScoreWithIndex, ScoreWithIndex + (long)NumSort,
+                      ScoreWithIndex + (long)NumMoves,
+                      [](const std::pair<double, std::size_t>& Elem1,
+                         const std::pair<double, std::size_t>& Elem2) {
+                          return Elem1.first > Elem2.first;
+                      });
+    for (std::size_t I = 0; I < NumSort; ++I) {
+        F->getIsTarget()[ScoreWithIndex[I].second] = true;
+    }
+    return NumSort;
 }
 
 uint16_t Worker::executeSequentialHalving(Frame* F) const {

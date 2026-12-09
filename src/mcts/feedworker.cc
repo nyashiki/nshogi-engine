@@ -26,7 +26,7 @@ FeedWorker::FeedWorker(const Context* C, FeedQueue* FQueue, EvalCache* EC)
 }
 
 bool FeedWorker::doTask() {
-    auto B = Queue->get();
+    std::unique_ptr<Batch>&& B = Queue->get();
 
     if (B == nullptr) {
         return false;

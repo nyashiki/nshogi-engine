@@ -158,8 +158,9 @@ bool EvalCache::reclaimAndReserve(std::size_t Bytes, std::size_t BIdx,
     if (reserve(Bytes) || Reclaim(&Buckets[BIdx], Slot)) {
         return true;
     }
-    // There is no fixed per-bucket payload limit. Try other buckets
-    // without waiting for their readers or writers.
+    // Used only when a new entry cannot fit even after local evictions.
+    // An oversized entry can borrow space from other buckets; there is no
+    // fixed per-bucket payload limit. Never wait on another bucket's readers.
     for (std::size_t I = 0; I < NumBuckets; ++I) {
         const std::size_t Idx =
             EvictionCursor.fetch_add(1, std::memory_order_relaxed) % NumBuckets;

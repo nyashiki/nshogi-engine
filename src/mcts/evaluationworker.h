@@ -50,7 +50,7 @@ class EvaluationWorker : public worker::Worker {
 
     void initializationTask() override;
     bool doTask() override;
-    void getBatch();
+    std::vector<global_config::FeatureType> getBatch();
     std::unique_ptr<Batch> doInference();
     void addToFeedQueue(std::unique_ptr<Batch>&& B);
 
@@ -67,9 +67,6 @@ class EvaluationWorker : public worker::Worker {
     std::size_t GPUId_;
 
     std::size_t BatchCount;
-    bool BatchHasPending = false;
-    // Search threads can compare these features until finishBatch().
-    std::vector<global_config::FeatureType> PendingFeatures;
     core::Color* PendingSideToMoves;
     Node** PendingNodes;
     uint64_t* PendingHashes;

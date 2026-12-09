@@ -40,14 +40,14 @@ struct Node {
         : Parent(ParentNode)
         , NumChildren(0)
         , ExpandedEnd(0)
-        , Repetition(core::RepetitionStatus::NoRepetition)
         , VisitsAndVirtualLoss(0)
         , ExpectedScoreAccumulated(0)
         , DrawRateAccumulated(0)
         , PlyToTerminalSolved(0)
-        , SolverMove(core::Move16::MoveNone().value())
         , WinRatePredicted(0)
-        , DrawRatePredicted(0) {
+        , DrawRatePredicted(0)
+        , SolverMove(0)
+        , Repetition(core::RepetitionStatus::NoRepetition) {
     }
 
     static constexpr int VirtualLossShift = 40;
@@ -123,6 +123,14 @@ struct Node {
         return DrawRateAccumulated.load(std::memory_order_acquire);
     }
 
+    // Score from this node's side to move, with draws worth DrawValue.
+    inline double getScore(double DrawValue) const {
+        const auto Stats = getSearchStats();
+        assert(Stats.Visits > 0);
+        return math::score::withDrawValue(Stats.ExpectedScoreSum, Stats.DrawSum,
+                                          DrawValue) / (double)Stats.Visits;
+    }
+
     struct SearchStats {
         uint64_t Visits;
         uint64_t VirtualLoss;
@@ -163,13 +171,6 @@ struct Node {
                 return {Visits, VirtualLoss, Score, Draw};
             }
         }
-    }
-
-    inline double getScore(double DrawValue) const {
-        const auto Stats = getSearchStats();
-        assert(Stats.Visits > 0);
-        return math::score::withDrawValue(Stats.ExpectedScoreSum, Stats.DrawSum,
-                                          DrawValue) / (double)Stats.Visits;
     }
 
     inline int16_t getPlyToTerminalSolved() const {
@@ -508,13 +509,7 @@ struct Node {
     // Exclusive upper bound of claimed or published child indices. A failed
     // allocation can leave a hole in this range.
     std::atomic<uint16_t> ExpandedEnd;
-    lock::SpinLock BackupLock;
-    core::RepetitionStatus Repetition;
-    // Max over solved edges needs only the presence of a win or a draw.
-    enum : uint8_t { DrawingMove = 1, WinningMove = 2 };
-    std::atomic<uint8_t> SolvedMoves{0};
-    // Once solved, a zero ply is a draw. Its sign gives the winner otherwise.
-    std::atomic<bool> Solved{false};
+    float SideDrawValue = 0.5f;
     Pointer<Edge> Edges;
 
     // Variables updated in search iteration.
@@ -523,16 +518,23 @@ struct Node {
     std::atomic<double> ExpectedScoreAccumulated;
     std::atomic<double> DrawRateAccumulated;
     std::atomic<int16_t> PlyToTerminalSolved;
-
-    // MoveNone is unsearched, MoveNull is claimed, and MoveInvalid means
-    // the bounded search finished without a proof. A mating move is final.
-    std::atomic<uint16_t> SolverMove;
+    lock::SpinLock BackupLock;
+    // Max over solved edges needs only the presence of a win or a draw.
+    enum : uint8_t { DrawingMove = 1, WinningMove = 2 };
+    std::atomic<uint8_t> SolvedMoves{0};
 
     // Raw outputs of the evaluation function. WinRatePredicted is
     // P(win | not draw), not the neutral expected score accumulated above.
     float WinRatePredicted;
     float DrawRatePredicted;
-    float SideDrawValue = 0.5f;
+
+    // MoveNone is unsearched, MoveNull is claimed, and MoveInvalid means
+    // the bounded search finished without a proof. A mating move is final.
+    std::atomic<uint16_t> SolverMove;
+
+    core::RepetitionStatus Repetition;
+    // Once solved, a zero ply is a draw. Its sign gives the winner otherwise.
+    std::atomic<bool> Solved{false};
 };
 
 static_assert(sizeof(Node) == 64, "Node must fit in one 64-byte cache line");

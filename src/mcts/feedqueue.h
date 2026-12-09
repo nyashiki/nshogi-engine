@@ -78,8 +78,10 @@ struct Batch {
         return MyHashes[Index];
     }
 
-    // The numLegalMoves(Index) logits are in the original legal-move order.
-    // The consumer applies softmax in place before storing the policy.
+    // The policy logits of the legal moves of the position, aligned
+    // with the original edge order of node(Index) (numLegalMoves(Index)
+    // entries). The consumer may update the values in place (e.g.
+    // apply softmax).
     float* legalPolicy(std::size_t Index) const {
         return MyLegalPolicies.get() + MyPolicyOffsets[Index];
     }
