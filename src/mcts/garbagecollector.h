@@ -34,10 +34,13 @@ class GarbageCollector {
     void addGarbage(Pointer<Node>&& Node);
     void addGarbages(std::vector<Pointer<Node>>&& Nodes);
     void recycleRoot(Node* Root);
+    void await();
 
  private:
     std::mutex Mtx;
     std::condition_variable Cv;
+    std::condition_variable IdleCv;
+    std::size_t ActiveWorkers = 0;
     bool ToExit;
 
     void mainLoop();

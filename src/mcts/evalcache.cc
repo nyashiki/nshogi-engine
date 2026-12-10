@@ -96,6 +96,13 @@ std::size_t EvalCache::getMemoryLimit() const {
     return MemoryLimit;
 }
 
+void EvalCache::clear() {
+    std::destroy_n(Buckets, NumBuckets);
+    std::uninitialized_value_construct_n(Buckets, NumBuckets);
+    PayloadBytes.store(0, std::memory_order_relaxed);
+    EvictionCursor.store(0, std::memory_order_relaxed);
+}
+
 std::size_t EvalCache::bucketIndex(uint64_t Hash) const {
     return (std::size_t)(((Hash >> 32) * (uint64_t)NumBuckets) >> 32);
 }

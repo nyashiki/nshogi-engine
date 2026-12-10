@@ -42,6 +42,8 @@ class EvalCache {
     bool store(uint64_t Hash, uint16_t NumM, const float* P, float WR, float D);
     bool load(uint64_t Hash, EvalInfo*);
     bool load(const core::State&, EvalInfo*);
+    // Call only after all readers and writers have stopped.
+    void clear();
 
     // Retained storage, including headers and a conservative allocation
     // overhead allowance. Transient resize buffers / caller scratch are extra.

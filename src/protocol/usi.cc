@@ -352,6 +352,9 @@ void mainLoop() {
             setOption(Stream);
         } else if (Command == "stop") {
             stop();
+        } else if (Command == "reset") {
+            Executor->pushCommand(std::make_shared<command::commands::Reset>(),
+                                  true);
         } else if (Command == "d" || Command == "debug") {
             debug();
         } else if (Command == "quit" || Command == "exit" || Command == "q") {

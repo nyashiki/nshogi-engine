@@ -130,6 +130,22 @@ void Manager::resetSearchTree() {
     SearchTree->reset();
 }
 
+void Manager::reset() {
+    interrupt();
+    std::lock_guard<std::mutex> Lock(MutexSupervisor);
+    // Pondering can keep the workers running after the supervisor returns.
+    awaitWorkers();
+    resetSearchTree();
+    if (ECache != nullptr) {
+        ECache->clear();
+    }
+    // Reclaim the entire previous search budget before accepting the next go.
+    GC->await();
+    assert(NodeAllocator.getUsed() == 0 && EdgeAllocator.getUsed() == 0);
+    std::lock_guard<std::mutex> StatusLock(MutexStatus);
+    Status = ManagerStatus::Idle;
+}
+
 void Manager::setupAllocator() {
     std::thread NodeAllocatorPrepareThread([&]() {
         NodeAllocator.resize(

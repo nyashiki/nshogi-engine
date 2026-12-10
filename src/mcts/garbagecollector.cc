@@ -78,21 +78,23 @@ void GarbageCollector::recycleRoot(Node* Root) {
     std::construct_at(Root, nullptr);
 }
 
+void GarbageCollector::await() {
+    std::unique_lock<std::mutex> Lock(Mtx);
+    IdleCv.wait(Lock, [this] { return Garbages.empty() && ActiveWorkers == 0; });
+}
+
 void GarbageCollector::mainLoop() {
+    std::unique_lock<std::mutex> Lock(Mtx);
     while (true) {
         std::queue<Pointer<Node>> NodesToProcess;
 
-        {
-            std::unique_lock<std::mutex> Lock(Mtx);
-
-            Cv.wait(Lock, [&] { return !Garbages.empty() || ToExit; });
-
-            if (Garbages.empty() && ToExit) {
-                break;
-            }
-
-            Garbages.swap(NodesToProcess);
+        Cv.wait(Lock, [&] { return !Garbages.empty() || ToExit; });
+        if (Garbages.empty() && ToExit) {
+            break;
         }
+        Garbages.swap(NodesToProcess);
+        ++ActiveWorkers;
+        Lock.unlock();
 
         while (!NodesToProcess.empty()) {
             auto NodeToProcess = std::move(NodesToProcess.front());
@@ -111,6 +113,11 @@ void GarbageCollector::mainLoop() {
 
             NodeToProcess->getEdge().destroy(EA, NumChildren);
             NodeToProcess.destroy(NA, 1);
+        }
+
+        Lock.lock();
+        if (--ActiveWorkers == 0 && Garbages.empty()) {
+            IdleCv.notify_all();
         }
     }
 }

@@ -27,6 +27,7 @@ enum class CommandType {
     CT_SetPosition,
     CT_Think,
     CT_Stop,
+    CT_Reset,
 };
 
 class ICommand {

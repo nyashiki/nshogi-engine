@@ -23,6 +23,7 @@
 #include "commands/config.h"
 #include "commands/getready.h"
 #include "commands/noop.h"
+#include "commands/reset.h"
 #include "commands/setposition.h"
 #include "commands/stop.h"
 #include "commands/think.h"
@@ -52,6 +53,7 @@ class Executor {
     void executeCommand(const commands::SetPosition* Command);
     void executeCommand(const commands::Think* Command);
     void executeCommand(const commands::Stop* Command);
+    void executeCommand(const commands::Reset* Command);
 
     void setConfig(const commands::BoolConfig* Config);
     void setConfig(const commands::IntegerConfig* Config);

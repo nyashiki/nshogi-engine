@@ -289,7 +289,70 @@ TEST_P(ManagerSwitch, BookStopDoesNotCancelTheFollowingSearch) {
     }
 }
 
+TEST_P(ManagerSwitch, ResetDrainsThinkingOrPondering) {
+    ContextManager C;
+    configure(C, GetParam());
+    C.setEvalCacheMemoryMB(0);
+    C.setNumGarbageCollectorThreads(2);
+    const auto State = core::StateBuilder::getInitialState();
+    Limit Lim;
+    if (GetParam()) {
+        Lim.NumNodes = 32;
+    }
+    Replies Completed;
+    mcts::Tree* Tree = nullptr;
+    mcts::Manager Manager(C.getContext(), std::make_shared<SilentLogger>());
+    Manager.thinkNextMove(
+        State, core::StateConfig{}, Lim,
+        [&](auto Move) { Completed.add(0, Move); },
+        [&](auto* T) { Tree = T; });
+    if (GetParam()) {
+        ASSERT_TRUE(Completed.awaitSize(1));
+    }
+    Manager.reset();
+    ASSERT_EQ(Completed.Moves.size(), 1U);
+    EXPECT_TRUE(isLegal(State, Completed.Moves[0].second));
+    ASSERT_NE(Tree, nullptr);
+    EXPECT_EQ(Tree->getRoot(), nullptr);
+    EXPECT_EQ(Tree->getRootState(), nullptr);
+}
+
 INSTANTIATE_TEST_SUITE_P(Pondering, ManagerSwitch, testing::Bool());
+
+TEST(Manager, ResetReevaluatesTheRoot) {
+    class ColdRootLogger : public SilentLogger {
+        void printStatistics(const mcts::Statistics& Stat) const override {
+            EXPECT_EQ(Stat.numCacheHit(), 0U);
+            EXPECT_EQ(Stat.batchSizeAccumulated(), 1U);
+        }
+    };
+    ContextManager C;
+    configure(C, false);
+    C.setNumSearchThreads(1);
+    C.setPrintStatistics(true);
+    const auto State = core::StateBuilder::getInitialState();
+    core::StateConfig Config;
+    // Only the root needs inference. Each legal move reaches the ply limit.
+    Config.MaxPly = State.getPly() + 1;
+    Replies Completed;
+    mcts::Manager Manager(C.getContext(), std::make_shared<ColdRootLogger>());
+    for (int I = 0; I < 2; ++I) {
+        if (I == 1) {
+            Manager.reset();
+        }
+        Manager.thinkNextMove(
+            State, Config, NoLimit,
+            [&, I](auto Move) { Completed.add(I, Move); },
+            [](auto* Tree) {
+                const auto* Root = Tree->getRoot();
+                EXPECT_TRUE(Root->isSolvedDraw());
+                EXPECT_EQ(Root->getVisitsAndVirtualLoss(),
+                          1U + Root->getNumChildren());
+            });
+        ASSERT_TRUE(Completed.awaitSize((std::size_t)I + 1));
+        EXPECT_TRUE(isLegal(State, Completed.Moves.back().second));
+    }
+}
 
 TEST(Manager, NextLimitIsAppliedOnlyAfterPonderingStops) {
     ContextManager C;

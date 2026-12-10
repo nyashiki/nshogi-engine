@@ -57,6 +57,7 @@ class Manager {
                        std::function<void(core::Move32)> Callback,
                        std::function<void(Tree*)> SearchTreeCallback = nullptr);
     void interrupt();
+    void reset();
 
     void resetSearchTree();
 

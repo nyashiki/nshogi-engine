@@ -91,6 +91,8 @@ void Executor::executeCommand(std::shared_ptr<ICommand> Command) {
         executeCommand(static_cast<commands::Think*>(Command.get()));
     } else if (Command->type() == CommandType::CT_Stop) {
         executeCommand(static_cast<commands::Stop*>(Command.get()));
+    } else if (Command->type() == CommandType::CT_Reset) {
+        executeCommand(static_cast<commands::Reset*>(Command.get()));
     }
 
     Command->setDone();
@@ -151,6 +153,12 @@ void Executor::executeCommand(const commands::Think* Command) {
 void Executor::executeCommand(const commands::Stop*) {
     if (Manager != nullptr) {
         Manager->interrupt();
+    }
+}
+
+void Executor::executeCommand(const commands::Reset*) {
+    if (Manager != nullptr) {
+        Manager->reset();
     }
 }
 

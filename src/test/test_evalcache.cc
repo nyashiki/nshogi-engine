@@ -89,6 +89,29 @@ TEST(EvalCache, StoreLoadRoundTrip) {
     }
 }
 
+TEST(EvalCache, ClearReleasesPayloadAndAllowsRefill) {
+    EvalCache Cache(1);
+    const auto EmptyBytes = Cache.getMemoryUsed();
+    EvalCache::EvalInfo Info;
+    const uint64_t Keys[] = {0, UINT64_MAX};
+    for (const auto Key : Keys) {
+        fillEntry(Key, &Info);
+        ASSERT_TRUE(Cache.store(Key, Info.NumMoves, Info.Policy.data(),
+                                Info.WinRate, Info.DrawRate));
+    }
+    EXPECT_GT(Cache.getMemoryUsed(), EmptyBytes);
+    Cache.clear();
+    EXPECT_EQ(Cache.getMemoryUsed(), EmptyBytes);
+    for (const auto Key : Keys) {
+        EXPECT_FALSE(Cache.load(Key, &Info));
+        fillEntry(Key, &Info);
+        ASSERT_TRUE(Cache.store(Key, Info.NumMoves, Info.Policy.data(),
+                                Info.WinRate, Info.DrawRate));
+        ASSERT_TRUE(Cache.load(Key, &Info));
+        expectEntryMatches(Key, Info);
+    }
+}
+
 TEST(EvalCache, RejectsEmptyPolicy) {
     EvalCache Cache(1);
 
