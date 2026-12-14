@@ -742,7 +742,7 @@ int Worker::provenLossPlies(core::State& State, const core::StateConfig& Config,
         return 0;
     }
 
-    auto Generated = core::MoveGenerator::generateLegalMoves<false>(State);
+    auto Generated = core::MoveGenerator::generateLegalMoves(State);
     const auto Replies = excludePawnDropMate(State, Generated);
     if (Replies.empty()) {
         return lastMoveWasCheckingPawnDrop(State) ? 0 : 1;
