@@ -405,7 +405,7 @@ bool SearchWorker::doTask() {
     }
 
     // Resolving a node from all its children requires every legal reply.
-    auto Generated = core::MoveGenerator::generateLegalMoves<false>(*State);
+    auto Generated = core::MoveGenerator::generateLegalMoves(*State);
     const auto Moves = excludePawnDropMate(*State, Generated);
     if (Moves.empty()) {
         PStat->incrementNumCheckmate();
