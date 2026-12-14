@@ -41,7 +41,10 @@ Node* Tree::updateRoot(const nshogi::core::State& State, bool ReUse) {
     // SFEN ply offset. A shorter history cannot extend the current root.
     const uint16_t RootPly = RootState->getPly(false);
     const uint16_t StatePly = State.getPly(false);
-    if (StatePly < RootPly) {
+    // The same board and history with a different SFEN offset has different
+    // NN progress features and a different distance to the draw limit.
+    if (StatePly < RootPly ||
+        State.getPly() - StatePly != RootState->getPly() - RootPly) {
         return createNewRoot(State);
     }
 

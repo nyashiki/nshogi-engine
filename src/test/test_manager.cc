@@ -317,6 +317,37 @@ TEST_P(ManagerSwitch, ResetDrainsThinkingOrPondering) {
     EXPECT_EQ(Tree->getRootState(), nullptr);
 }
 
+TEST_P(ManagerSwitch, MateJobsAreDrainedBeforeResetOrReusingTheTree) {
+    ContextManager C;
+    configure(C, GetParam());
+    C.setNumSearchThreads(1);
+    C.setNumCheckmateSearchThreads(2);
+    // Black has a mate in one. White has checks but no forced mate.
+    const auto Win = nshogi::io::sfen::StateBuilder::newState(
+        "4k4/9/9/3N5/5R3/9/9/9/K8 b Gr2b3g4s3n4l18p 1");
+    const auto Other =
+        nshogi::io::sfen::StateBuilder::newState("4k4/9/9/9/9/9/9/9/4K4 w r 1");
+    const auto Mate = nshogi::io::sfen::sfenToMove32(Win.getPosition(), "G*5b");
+    Replies Completed;
+    mcts::Manager Manager(C.getContext(), std::make_shared<SilentLogger>());
+    for (int I = 0; I < 12; ++I) {
+        const auto& State = I % 2 == 0 ? Other : Win;
+        Limit Lim;
+        Lim.NumNodes = 64;
+        Manager.thinkNextMove(State, core::StateConfig{}, Lim,
+                              [&, I](auto Move) { Completed.add(I, Move); });
+        ASSERT_TRUE(Completed.awaitSize(static_cast<std::size_t>(I + 1)));
+        if (I % 2 == 0) {
+            EXPECT_TRUE(isLegal(State, Completed.Moves.back().second));
+        } else {
+            EXPECT_EQ(Mate, Completed.Moves.back().second);
+        }
+        if (I % 3 == 0) {
+            Manager.reset();
+        }
+    }
+}
+
 INSTANTIATE_TEST_SUITE_P(Pondering, ManagerSwitch, testing::Bool());
 
 TEST(Manager, ResetReevaluatesTheRoot) {

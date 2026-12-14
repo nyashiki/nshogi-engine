@@ -43,7 +43,7 @@ excludePawnDropMate(core::State& State, core::MoveList& Moves) {
     // An adjacent pawn check can only be evaded by a king move or a capture.
     const bool Mate =
         State.isInCheck() &&
-        core::MoveGenerator::generateLegalMoves<false>(State).size() == 0;
+        core::MoveGenerator::generateLegalMoves<true>(State).size() == 0;
     State.undoMove();
     if (!Mate) {
         return Moves;

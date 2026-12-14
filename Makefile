@@ -54,6 +54,7 @@ SOURCES :=                              \
 	src/allocator/default.cc            \
     src/book/book.cc                    \
 	src/mcts/garbagecollector.cc        \
+	src/mcts/matesearch.cc              \
 	src/mcts/manager.cc                 \
 	src/mcts/evaluationqueue.cc         \
 	src/mcts/evaluationworker.cc        \

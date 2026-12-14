@@ -54,6 +54,12 @@ struct Node {
     static constexpr uint64_t VisitMask = (1ULL << VirtualLossShift) - 1;
 
     inline void resetParent(Node* P = nullptr) {
+        // A promoted root is eligible for the larger root DFPN budget.
+        // The old search and all its mate jobs have finished at reroot.
+        if (P == nullptr && Parent != nullptr &&
+            getSolverResult().isInvalid()) {
+            setSolverResult(core::Move16::MoveNone());
+        }
         Parent = P;
     }
 
@@ -417,11 +423,16 @@ struct Node {
         return mostPromisingEdgeV1();
     }
 
+    bool needsMateSearch() const {
+        return SolverMove.load(std::memory_order_relaxed) ==
+               core::Move16::MoveNone().value();
+    }
+
     bool tryStartMateSearch() {
         uint16_t Expected = core::Move16::MoveNone().value();
         // Revisited nodes usually have an owner or a result already. Keep
         // that path read-only to avoid contending for the cache line.
-        return SolverMove.load(std::memory_order_relaxed) == Expected &&
+        return needsMateSearch() &&
                SolverMove.compare_exchange_strong(
                    Expected, core::Move16::MoveNull().value(),
                    std::memory_order_relaxed);

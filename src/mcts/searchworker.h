@@ -18,12 +18,12 @@
 #include "edge.h"
 #include "evalcache.h"
 #include "evaluationqueue.h"
+#include "matesearch.h"
 #include "node.h"
 #include "statistics.h"
 
 #include <nshogi/core/state.h>
 #include <nshogi/core/stateconfig.h>
-#include <nshogi/solver/dfpn.h>
 
 #include <chrono>
 #include <functional>
@@ -35,8 +35,7 @@ namespace mcts {
 
 class SearchWorker : public worker::Worker {
  public:
-    SearchWorker(bool CheckmateSearchEnabled,
-                 allocator::Allocator* NodeAllocator,
+    SearchWorker(MateSearch*, allocator::Allocator* NodeAllocator,
                  allocator::Allocator* EdgeAllocator, EvaluationQueue*,
                  EvalCache*, Statistics* Stat);
     ~SearchWorker();
@@ -47,20 +46,9 @@ class SearchWorker : public worker::Worker {
     static constexpr int32_t CBase = 19652;
     static constexpr double CInit = 1.25;
 
-    // A single failed descent can be a transient race with another
-    // worker; a short streak of them occurs while harvesting a freshly
-    // fed frontier; only a long streak means every reachable leaf is
-    // pending evaluation. On short streaks the worker briefly pauses and
-    // retries: the pause must stay in the microsecond range because the
-    // retries themselves (through the transient virtual losses they
-    // leave behind) are what steers descents to free leaves and keeps
-    // the evaluation pipeline saturated, while anything longer (a yield
-    // or a sleep) throttles the retries so much that the in-flight
-    // evaluations collapse to a single batch and the pipeline stages
-    // serialize. Only on long streaks does the worker sleep to release
-    // the core; the sleep must stay well below the feed interval since
-    // slots for new descents open up per fed node and a sleeping worker
-    // cannot see them until it wakes up.
+    // Back off only after several bounded retries fail. A short pause
+    // keeps workers responsive to new results while a long wait (e.g.
+    // a single forced move pending) should release the core.
     static constexpr uint32_t NullLeafStreakToPause = 3;
     static constexpr uint32_t NullLeafStreakToSleep = 1024;
     static constexpr std::chrono::microseconds NullLeafRetryPause{2};
@@ -68,18 +56,13 @@ class SearchWorker : public worker::Worker {
 
     bool doTask() override;
 
-    Node* collectOneLeaf();
-    // The caller owns the node's mate-search reservation.
-    void searchForMate(Node*);
-
-    void evaluateByRule(Node*);
-
+    Node* collectOneLeaf(Node** BlockedPath = nullptr);
+    Node* collectWithRetries();
     Edge* computeUCBMaxEdge(Node*, uint16_t NumChildren, uint64_t PriorCounts,
                             bool regardNotVisitedWin,
                             const Edge* RetryEdge = nullptr);
-    void incrementVirtualLosses(Node*);
 
-    const bool MyCheckmateSearchEnabled;
+    MateSearch* const Mates;
 
     std::unique_ptr<core::State> State;
     core::StateConfig Config;
@@ -91,7 +74,6 @@ class SearchWorker : public worker::Worker {
     allocator::Allocator* EA;
     EvaluationQueue* EQueue;
     EvalCache* ECache;
-    solver::dfpn::Solver DfPnSolver;
     Statistics* PStat;
     uint32_t ConsecutiveNullLeaves;
     const Edge* LastBlockedEdge;
@@ -101,7 +83,7 @@ class SearchWorker : public worker::Worker {
 
 class SearchWorkerMaster : public SearchWorker {
  public:
-    SearchWorkerMaster(const Context*, bool CheckmateSearchEnabled,
+    SearchWorkerMaster(const Context*, MateSearch*,
                        allocator::Allocator* NodeAllocator,
                        allocator::Allocator* EdgeAllocator, EvaluationQueue*,
                        EvalCache*, Statistics*,

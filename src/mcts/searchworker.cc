@@ -11,13 +11,16 @@
 #include "../globalconfig.h"
 #include "../movelegality.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <thread>
 #include <utility>
 
 #include <nshogi/core/movegenerator.h>
+#include <nshogi/solver/mate1ply.h>
 
 namespace nshogi {
 namespace engine {
@@ -30,6 +33,21 @@ void cancelVirtualLoss(Node* N) {
         N->decrementVirtualLoss();
         N = N->getParent();
     } while (N != nullptr);
+}
+
+core::Move32 immediateMate(core::State& State,
+                           std::span<const core::Move32> Moves) {
+    const auto Move = solver::mate1ply::solve(State);
+    if (Move.isNone() ||
+        std::find(Moves.begin(), Moves.end(), Move) == Moves.end()) {
+        return core::Move32::MoveNone();
+    }
+    State.doMove(Move);
+    const bool Mate =
+        State.isInCheck() &&
+        core::MoveGenerator::generateLegalMoves<true>(State).size() == 0;
+    State.undoMove();
+    return Mate ? Move : core::Move32::MoveNone();
 }
 
 core::RepetitionStatus terminalRepetition(const core::State& State) {
@@ -62,17 +80,16 @@ core::RepetitionStatus terminalRepetition(const core::State& State) {
 
 } // namespace
 
-SearchWorker::SearchWorker(bool CheckmateSearchEnabled,
+SearchWorker::SearchWorker(MateSearch* MatePool,
                            allocator::Allocator* NodeAllocator,
                            allocator::Allocator* EdgeAllocator,
                            EvaluationQueue* EQ, EvalCache* EC, Statistics* Stat)
     : worker::Worker(true)
-    , MyCheckmateSearchEnabled(CheckmateSearchEnabled)
+    , Mates(MatePool)
     , NA(NodeAllocator)
     , EA(EdgeAllocator)
     , EQueue(EQ)
     , ECache(EC)
-    , DfPnSolver(CheckmateSearchEnabled ? 64 : 0)
     , PStat(Stat)
     , ConsecutiveNullLeaves(0)
     , LastBlockedEdge(nullptr) {
@@ -96,7 +113,7 @@ void SearchWorker::updateRoot(const core::State& S,
     LastBlockedEdge = nullptr;
 }
 
-Node* SearchWorker::collectOneLeaf() {
+Node* SearchWorker::collectOneLeaf(Node** BlockedPath) {
     if (PStat->hasAllocationFailure()) {
         return nullptr;
     }
@@ -130,7 +147,11 @@ Node* SearchWorker::collectOneLeaf() {
         // No descent is needed after a proof or while the best edge is pending.
         if (E == nullptr) {
             PStat->incrementNumNullUCBMaxEdge();
-            cancelVirtualLoss(CurrentNode);
+            if (BlockedPath && LastBlockedEdge && CurrentNode != RootNode) {
+                *BlockedPath = CurrentNode;
+            } else {
+                cancelVirtualLoss(CurrentNode);
+            }
             return nullptr;
         }
 
@@ -168,36 +189,13 @@ Node* SearchWorker::collectOneLeaf() {
     }
 }
 
-void SearchWorker::searchForMate(Node* N) {
-    const auto StartTime = std::chrono::steady_clock::now();
-    const auto CheckmateSequence = DfPnSolver.solveWithPV(
-        State.get(), 1000,
-        static_cast<uint64_t>(std::min(64, Config.MaxPly - State->getPly())));
-    const auto EndTime = std::chrono::steady_clock::now();
-    const auto Elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        EndTime - StartTime);
-    PStat->incrementNumSolverWorked();
-    PStat->updateSolverElapsed(static_cast<uint64_t>(Elapsed.count()));
-
-    if (CheckmateSequence.empty()) {
-        N->setSolverResult(core::Move16::MoveInvalid());
-    } else {
-        // A reader can stop the search as soon as it sees the solved distance.
-        N->setSolverResult(core::Move16(CheckmateSequence.front()));
-        N->setPlyToTerminalSolved(
-            static_cast<int16_t>(CheckmateSequence.size()));
-    }
-}
-
 Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
                                       uint64_t PriorCounts,
                                       bool regardNotVisitedWin,
                                       const Edge* RetryEdge) {
     assert(NumChildren > 0);
-    if (MyCheckmateSearchEnabled) {
-        if (N->tryStartMateSearch()) {
-            searchForMate(N);
-        }
+    if (Mates != nullptr) {
+        Mates->submit(N, *State, Config.MaxPly, PriorCounts & Node::VisitMask);
         if (N->isSolved()) {
             return nullptr;
         }
@@ -212,8 +210,8 @@ Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
         if (ArrivalRank == 0 && End == 0) {
             return &N->getEdge()[0];
         }
-        PriorCounts = N->getVisitsAndVirtualLoss() -
-                      (1ULL << Node::VirtualLossShift);
+        PriorCounts =
+            N->getVisitsAndVirtualLoss() - (1ULL << Node::VirtualLossShift);
         const uint64_t Rank =
             std::min(ArrivalRank, PriorCounts >> Node::VirtualLossShift);
         // The next move in arrival order is still free if all existing
@@ -239,7 +237,8 @@ Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
     }
 
     const uint64_t CurrentVirtualVisits =
-        (PriorCounts & Node::VisitMask) + (PriorCounts >> Node::VirtualLossShift);
+        (PriorCounts & Node::VisitMask) +
+        (PriorCounts >> Node::VirtualLossShift);
     const double DrawValue = State->getSideToMove() == core::Black
                                  ? Config.BlackDrawValue
                                  : Config.WhiteDrawValue;
@@ -277,8 +276,8 @@ Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
             // A claim without a published node represents one virtual visit.
             // Once published, the child's own count is authoritative, even
             // when an evaluation was cancelled and it is available again.
-            const uint64_t Pending = Child ? Stats.VirtualLoss
-                                           : (Edge->isExpanding() ? 1U : 0U);
+            const uint64_t Pending =
+                Child ? Stats.VirtualLoss : (Edge->isExpanding() ? 1U : 0U);
             double UCBValue = Const * Edge->getProbability();
             if (Pending != 0) {
                 PStat->incrementNumBeingExtractedChildren();
@@ -303,10 +302,9 @@ Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
             continue;
         }
 
-        const double UCBValue =
-            Stats.scoreFromParent(DrawValue) +
-            Const * Edge->getProbability() /
-                (double)(1 + Stats.virtualVisits());
+        const double UCBValue = Stats.scoreFromParent(DrawValue) +
+                                Const * Edge->getProbability() /
+                                    (double)(1 + Stats.virtualVisits());
 
         if (UCBValue > UCBMaxValue) {
             UCBMaxValue = UCBValue;
@@ -335,6 +333,31 @@ Edge* SearchWorker::computeUCBMaxEdge(Node* N, uint16_t NumChildren,
     return UCBMaxEdge;
 }
 
+Node* SearchWorker::collectWithRetries() {
+    // A pending evaluation can win PUCT on every retry. Keep the path
+    // to its parent reserved for a few alternative descents, so PUCT can
+    // redirect work higher in the tree without forcing a low-prior sibling.
+    // Release every temporary reservation before enqueueing or stopping.
+    Node* Blocked[8];
+    std::size_t Count = 0;
+    Node* Leaf;
+    do {
+        while (State->getPly() != RootPly) {
+            State->undoMove();
+        }
+        Node* Path = nullptr;
+        Leaf = collectOneLeaf(&Path);
+        if (Path == nullptr) {
+            break;
+        }
+        Blocked[Count++] = Path;
+    } while (Count < std::size(Blocked));
+    while (Count != 0) {
+        cancelVirtualLoss(Blocked[--Count]);
+    }
+    return Leaf;
+}
+
 bool SearchWorker::doTask() {
 #ifdef SEARCH_WORKER_DELAY_NS
     // Busy-wait rather than sleep: a low-clocked CPU keeps the core occupied
@@ -345,18 +368,10 @@ bool SearchWorker::doTask() {
     }
 #endif
 
-    // Go back to the root state.
-    while (State->getPly() != RootPly) {
-        State->undoMove();
-    }
-
-    Node* LeafNode = collectOneLeaf();
+    Node* LeafNode = collectWithRetries();
 
     if (LeafNode == nullptr) {
         PStat->incrementNumNullLeaf();
-        // See the comment on the constants in the header for why short
-        // streaks take a microsecond-scale pause and only long streaks
-        // sleep.
         ++ConsecutiveNullLeaves;
         if (ConsecutiveNullLeaves >= NullLeafStreakToPause) {
             if (ConsecutiveNullLeaves >= NullLeafStreakToSleep) {
@@ -404,8 +419,7 @@ bool SearchWorker::doTask() {
         }
     }
 
-    // Resolving a node from all its children requires every legal reply.
-    auto Generated = core::MoveGenerator::generateLegalMoves(*State);
+    auto Generated = core::MoveGenerator::generateLegalMoves<true>(*State);
     const auto Moves = excludePawnDropMate(*State, Generated);
     if (Moves.empty()) {
         PStat->incrementNumCheckmate();
@@ -440,6 +454,18 @@ bool SearchWorker::doTask() {
         return false;
     }
 
+    // Check immediate mates while we still own the expansion. This also
+    // covers cache hits and leaves that never receive a second visit.
+    if (Mates != nullptr && LeafNode != RootNode) {
+        const auto Mate = immediateMate(*State, Moves);
+        if (!Mate.isNone()) {
+            LeafNode->setSolverResult(core::Move16(Mate));
+            LeafNode->updateTerminal(1.0f, 0.0f, true);
+            PStat->incrementNumCheckmate();
+            return false;
+        }
+    }
+
     // Check cache.
     bool CacheFound = false;
     if (ECache != nullptr) {
@@ -465,8 +491,8 @@ bool SearchWorker::doTask() {
         const bool Succeeded = EQueue->add(*State, Config, LeafNode);
 
         if (Succeeded) {
-            if (MyCheckmateSearchEnabled && LeafNode->tryStartMateSearch()) {
-                searchForMate(LeafNode);
+            if (Mates != nullptr) {
+                Mates->submit(LeafNode, *State, Config.MaxPly, 0);
             }
         } else {
             // Our MCTS implementation marks a node as "in expansion" for speed:
@@ -489,13 +515,14 @@ bool SearchWorker::doTask() {
     return false;
 }
 
-SearchWorkerMaster::SearchWorkerMaster(
-    const Context* C, bool CheckmateSearchEnabled,
-    allocator::Allocator* NodeAllocator, allocator::Allocator* EdgeAllocator,
-    EvaluationQueue* EQueue, EvalCache* ECache, Statistics* Stat,
-    std::function<void()> SearchStopCallback, std::shared_ptr<logger::Logger> L)
-    : SearchWorker(CheckmateSearchEnabled, NodeAllocator, EdgeAllocator, EQueue,
-                   ECache, Stat)
+SearchWorkerMaster::SearchWorkerMaster(const Context* C, MateSearch* MatePool,
+                                       allocator::Allocator* NodeAllocator,
+                                       allocator::Allocator* EdgeAllocator,
+                                       EvaluationQueue* EQueue,
+                                       EvalCache* ECache, Statistics* Stat,
+                                       std::function<void()> SearchStopCallback,
+                                       std::shared_ptr<logger::Logger> L)
+    : SearchWorker(MatePool, NodeAllocator, EdgeAllocator, EQueue, ECache, Stat)
     , PContext(C)
     , Callback(SearchStopCallback)
     , Logger(std::move(L))
@@ -627,16 +654,15 @@ logger::PVLog SearchWorkerMaster::getPVLog() const {
     } else {
         if (Stats.Visits > 0) {
             Log.ExpectedScore = Stats.ExpectedScoreSum / (double)Stats.Visits;
-            Log.DrawRate = std::clamp(Stats.DrawSum / (double)Stats.Visits,
-                                      0.0, 1.0);
+            Log.DrawRate =
+                std::clamp(Stats.DrawSum / (double)Stats.Visits, 0.0, 1.0);
         } else {
             Log.ExpectedScore = 0.5;
             Log.DrawRate = 0.0;
         }
     }
-    Log.DrawValue = (State->getSideToMove() == core::Black)
-                        ? Config.BlackDrawValue
-                        : Config.WhiteDrawValue;
+    Log.DrawValue = (RootSideToMove == core::Black) ? Config.BlackDrawValue
+                                                    : Config.WhiteDrawValue;
 
     while (N != nullptr) {
         // A published child can still be expanding or awaiting evaluation.

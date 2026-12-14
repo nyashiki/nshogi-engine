@@ -55,13 +55,13 @@ class SelectionProbe : public mcts::SearchWorker {
  public:
     using SearchWorker::SearchWorker;
     SelectionProbe(allocator::Allocator* Allocator, mcts::Statistics* Stat,
-                   bool CheckmateSearchEnabled = false,
+                   mcts::MateSearch* Mates = nullptr,
                    mcts::EvaluationQueue* Queue = nullptr)
-        : SearchWorker(CheckmateSearchEnabled, Allocator, Allocator, Queue,
-                       nullptr, Stat) {
+        : SearchWorker(Mates, Allocator, Allocator, Queue, nullptr, Stat) {
     }
 
     using SearchWorker::collectOneLeaf;
+    using SearchWorker::collectWithRetries;
     using SearchWorker::computeUCBMaxEdge;
     using SearchWorker::doTask;
 
@@ -365,7 +365,7 @@ TEST_F(UCBSelection, StopIsIssuedOnlyOncePerSearch) {
     auto SecondDone = SecondCallback.get_future();
     mcts::SearchWorkerMaster* MasterPtr = nullptr;
     mcts::SearchWorkerMaster Master(
-        Context.getContext(), false, &Allocator, &Allocator, nullptr, nullptr,
+        Context.getContext(), nullptr, &Allocator, &Allocator, nullptr, nullptr,
         &Stat,
         [&]() {
             MasterPtr->stop();
@@ -411,7 +411,7 @@ TEST_F(UCBSelection, AwaitIncludesStopCallbackAfterLoopBecomesIdle) {
     std::atomic<bool> CallbackFinished{false};
     mcts::SearchWorkerMaster* MasterPtr = nullptr;
     mcts::SearchWorkerMaster Master(
-        Context.getContext(), false, &Allocator, &Allocator, nullptr, nullptr,
+        Context.getContext(), nullptr, &Allocator, &Allocator, nullptr, nullptr,
         &Stat,
         [&]() {
             MasterPtr->stop();
@@ -478,7 +478,7 @@ TEST_P(PVPublication, ReadsOnlyEvaluatedNodes) {
     mcts::SearchWorkerMaster* MasterPtr = nullptr;
     {
         mcts::SearchWorkerMaster Master(
-            Context.getContext(), false, &Allocator, &Allocator, nullptr,
+            Context.getContext(), nullptr, &Allocator, &Allocator, nullptr,
             nullptr, &Stat, [&]() { MasterPtr->stop(); }, Logger);
         MasterPtr = &Master;
         Master.updateRoot(Initial, Config, Root);
@@ -513,7 +513,7 @@ TEST_F(UCBSelection, SlowRootEvaluationRemainsPrivateToItsOwner) {
     mcts::SearchWorkerMaster* MasterPtr = nullptr;
     {
         mcts::SearchWorkerMaster Master(
-            Context.getContext(), false, &Allocator, &Allocator, nullptr,
+            Context.getContext(), nullptr, &Allocator, &Allocator, nullptr,
             nullptr, &Stat, [&]() { MasterPtr->stop(); }, Logger);
         MasterPtr = &Master;
         Master.updateRoot(Initial, Config, Root);
@@ -730,7 +730,8 @@ TEST_F(UCBSelection, EveryExpansionPatternMatchesFullScan) {
 class WorkerMateSearch : public UCBSelection {
  protected:
     mcts::EvaluationQueue Queue{1};
-    SelectionProbe Solver{&Allocator, &Stat, true, &Queue};
+    mcts::MateSearch Mates{2, &Stat};
+    SelectionProbe Solver{&Allocator, &Stat, &Mates, &Queue};
 
     void SetUp() override {
         Queue.open();
@@ -773,9 +774,22 @@ TEST_F(WorkerMateSearch, OnlyTheIllegalPawnInterpositionIsRemoved) {
     ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Root));
 }
 
-TEST_F(WorkerMateSearch, PendingRootAllowsSearchOfAnotherNode) {
+TEST_F(WorkerMateSearch, QuietRootDoesNotOccupySolverThread) {
     auto* Root = Tree.updateRoot(Initial, false);
     Solver.updateRoot(Initial, Config, Root);
+    Solver.doTask();
+    Mates.await();
+    EXPECT_EQ(Stat.numSolverWorked(), 0U);
+    EXPECT_TRUE(Root->getSolverResult().isInvalid());
+    ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Root));
+}
+
+TEST_F(WorkerMateSearch, PendingRootAllowsSearchOfAnotherNode) {
+    // After a king move, White can give check with a rook but cannot mate.
+    const auto State =
+        io::sfen::StateBuilder::newState("4k4/9/9/9/9/9/9/9/4K4 b r 1");
+    auto* Root = Tree.updateRoot(State, false);
+    Solver.updateRoot(State, Config, Root);
     // Pause the owner before it publishes a result. The other worker will
     // see the reservation first on enqueue, then on descent from the root.
     ASSERT_TRUE(Root->tryStartMateSearch());
@@ -787,6 +801,7 @@ TEST_F(WorkerMateSearch, PendingRootAllowsSearchOfAnotherNode) {
     auto* Child = Root->getEdge()[0].getTarget();
     ASSERT_NE(Child, nullptr);
     ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Child));
+    Mates.await();
     EXPECT_EQ(Stat.numSolverWorked(), 1U);
     EXPECT_TRUE(Child->getSolverResult().isInvalid());
     EXPECT_FALSE(Child->tryStartMateSearch());
@@ -801,14 +816,20 @@ TEST_P(MateSearchEntry, PublishesMatingMoveAndDistanceOnce) {
     const auto State = io::sfen::StateBuilder::newState(
         "4k4/9/9/3N5/5R3/9/9/9/K8 b Gr2b3g4s3n4l18p 1");
     auto* Root = Tree.updateRoot(State, false);
-    SelectionProbe NonSolver(&Allocator, &Stat, false, &Queue);
+    SelectionProbe NonSolver(&Allocator, &Stat, nullptr, &Queue);
     NonSolver.updateRoot(State, Config, Root);
     Solver.updateRoot(State, Config, Root);
 
     const bool SolveOnEnqueue = GetParam();
     (SolveOnEnqueue ? Solver : NonSolver).doTask();
+    Mates.await();
     EXPECT_EQ(Stat.numSolverWorked(), SolveOnEnqueue ? 1U : 0U);
     ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Root));
+    if (!SolveOnEnqueue) {
+        // The first revisit can continue while DFPN is pending.
+        Solver.select(Root);
+        Mates.await();
+    }
     EXPECT_EQ(Solver.select(Root), nullptr);
 
     EXPECT_EQ(Stat.numSolverWorked(), 1U);
@@ -861,7 +882,7 @@ TEST_F(UCBSelection, EarlierReservationsCompletingDoNotInflateParentPUCT) {
 TEST_F(UCBSelection, SynchronousDescentsMatchFullPUCTWithoutVirtualLoss) {
     mcts::EvaluationQueue Queue(1);
     Queue.open();
-    SelectionProbe Serial(&Allocator, &Stat, false, &Queue);
+    SelectionProbe Serial(&Allocator, &Stat, nullptr, &Queue);
     auto* Root = Tree.updateRoot(Initial, false);
     Config.BlackDrawValue = 0.2f;
     Config.WhiteDrawValue = 0.8f;
@@ -1027,6 +1048,55 @@ TEST_F(UCBSelection, RetryAtTheSamePendingEdgeUsesOneLocalVirtualLoss) {
     EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 1U);
 }
 
+TEST_F(UCBSelection, RetryReservesBlockedPathOnlyUntilAlternativeFound) {
+    auto* Root = makeRoot();
+    auto* Top = Worker.collectOneLeaf();
+    ASSERT_NE(Top, nullptr);
+    finishLeaf(Top, Worker.state());
+    for (uint16_t I = 0; I < Top->getNumChildren(); ++I) {
+        Top->getEdge()[I].setProbability(I == 0 ? 1.0f : 0.0f);
+    }
+    // One pending continuation. The top branch still wins against the
+    // second root move until its blocked descent is counted temporarily.
+    Root->getEdge()[0].setProbability(0.5f);
+    Root->getEdge()[1].setProbability(0.25f);
+    Root->getEdge()[2].setProbability(0.25f);
+    auto* Pending = Worker.collectWithRetries();
+    ASSERT_NE(Pending, nullptr);
+    ASSERT_EQ(Pending->getParent(), Top);
+    auto* Other = Worker.collectWithRetries();
+    ASSERT_NE(Other, nullptr);
+    EXPECT_GT(Stat.numNullUCBMaxEdge(), 0U);
+    EXPECT_EQ(Other, Root->getEdge()[1].getTarget());
+    EXPECT_EQ(Top->getVisitsAndVirtualLoss() >> mcts::Node::VirtualLossShift,
+              1U);
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss() >> mcts::Node::VirtualLossShift,
+              2U);
+    Pending->updateAncestors(0.5f, 0.0f);
+    Other->updateAncestors(0.5f, 0.0f);
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 4U);
+    EXPECT_EQ(Top->getVisitsAndVirtualLoss(), 2U);
+}
+
+TEST_F(UCBSelection, ExhaustedRetriesReleaseAllTemporaryReservations) {
+    auto* Root = makeRoot();
+    for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
+        Root->getEdge()[I].setProbability(I == 0 ? 1.0f : 0.0f);
+    }
+    auto* Top = Worker.collectOneLeaf();
+    ASSERT_NE(Top, nullptr);
+    finishLeaf(Top, Worker.state());
+    for (uint16_t I = 0; I < Top->getNumChildren(); ++I) {
+        Top->getEdge()[I].setProbability(I == 0 ? 1.0f : 0.0f);
+    }
+    auto* Pending = Worker.collectWithRetries();
+    ASSERT_NE(Pending, nullptr);
+    EXPECT_EQ(Worker.collectWithRetries(), nullptr);
+    Pending->updateAncestors(0.5f, 0.0f);
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 3U);
+    EXPECT_EQ(Top->getVisitsAndVirtualLoss(), 2U);
+}
+
 TEST_F(UCBSelection, ParentReservationsDoNotHideAnAvailableEdge) {
     auto* Root = makeRoot();
     const auto Count = Root->getNumChildren();
@@ -1052,7 +1122,7 @@ class SlabExpansion : public testing::Test {
     mcts::Tree Tree{&GC, &Nodes, nullptr};
     mcts::Statistics Stat;
     mcts::EvaluationQueue Queue{8};
-    SelectionProbe Worker{false, &Nodes, &Edges, &Queue, nullptr, &Stat};
+    SelectionProbe Worker{nullptr, &Nodes, &Edges, &Queue, nullptr, &Stat};
     mcts::Node* Root = nullptr;
     core::StateConfig Config;
 
@@ -1157,7 +1227,7 @@ TEST_F(SlabExpansion, WorkerFailureStopsTheMasterUntilTheNextSearch) {
     auto Logger = std::make_shared<PVRecordingLogger>();
     std::promise<void> Stopped;
     mcts::SearchWorkerMaster Master(
-        Context.getContext(), false, &Nodes, &Edges, &Queue, nullptr, &Stat,
+        Context.getContext(), nullptr, &Nodes, &Edges, &Queue, nullptr, &Stat,
         [&]() {
             Master.stop();
             Stopped.set_value();

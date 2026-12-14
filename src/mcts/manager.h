@@ -125,6 +125,7 @@ class Manager {
     std::function<void(Tree*)> STCallback;
 
     Statistics Stat;
+    std::unique_ptr<MateSearch> Mates;
 
     bool IsExiting;
 

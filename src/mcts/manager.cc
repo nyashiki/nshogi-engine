@@ -179,12 +179,14 @@ void Manager::setupSearchTree() {
 
 void Manager::setupEvaluationQueue(std::size_t BatchSize, std::size_t NumGPUs,
                                    std::size_t NumEvaluationWorkersPerGPU) {
-    // Mate searches can keep actual batches well below the configured maximum.
+    // Bound speculative work to one waiting batch per evaluator. Every
+    // queued leaf holds virtual losses along its path until the batch is
+    // fed, and the queue must drain before bestmove can be sent.
     // Start sharing once two requests per search worker have accumulated.
     const auto ShareAtSize =
         std::min(BatchSize, 2 * PContext->getNumSearchThreads());
     EQueue = std::make_unique<EvaluationQueue>(
-        BatchSize * NumGPUs * NumEvaluationWorkersPerGPU * 64,
+        BatchSize * NumGPUs * NumEvaluationWorkersPerGPU,
         ECache != nullptr ? ShareAtSize : 0);
 }
 
@@ -213,10 +215,14 @@ void Manager::setupEvaluationWorkers(std::size_t BatchSize, std::size_t NumGPUs,
 }
 
 void Manager::setupSearchWorkers(std::size_t NumSearchWorkers) {
+    const auto NumSolvers = PContext->getNumCheckmateSearchThreads();
+    if (NumSolvers > 0) {
+        Mates = std::make_unique<MateSearch>(NumSolvers, &Stat);
+    }
     for (std::size_t I = 1; I < NumSearchWorkers; ++I) {
         SearchWorkers.emplace_back(std::make_unique<SearchWorker>(
-            (I - 1) < PContext->getNumCheckmateSearchThreads(), &NodeAllocator,
-            &EdgeAllocator, EQueue.get(), ECache.get(), &Stat));
+            Mates.get(), &NodeAllocator, &EdgeAllocator, EQueue.get(),
+            ECache.get(), &Stat));
     }
     // IMPORTANT: add SearchWorkerMaster last in SearchWorkers because
     // the master controls when to stop all workers to search, stopWorkers(),
@@ -227,9 +233,9 @@ void Manager::setupSearchWorkers(std::size_t NumSearchWorkers) {
     //     for (auto& Worker : SearchWorkers) Worker->start()
     // naturally guarantees the master starts after the others start.
     SWorkerMaster = new SearchWorkerMaster(
-        PContext, PContext->getNumCheckmateSearchThreads() >= NumSearchWorkers,
-        &NodeAllocator, &EdgeAllocator, EQueue.get(), ECache.get(), &Stat,
-        std::bind(&Manager::searchStopCallback, this), PLogger);
+        PContext, Mates.get(), &NodeAllocator, &EdgeAllocator, EQueue.get(),
+        ECache.get(), &Stat, std::bind(&Manager::searchStopCallback, this),
+        PLogger);
     SearchWorkers.emplace_back(SWorkerMaster);
 }
 
@@ -470,6 +476,10 @@ void Manager::stopWorkers() {
 void Manager::awaitWorkers() {
     for (const auto& SearchWorker : SearchWorkers) {
         SearchWorker->await();
+    }
+    // No more submissions. Finish all borrowed nodes before reroot or GC.
+    if (Mates != nullptr) {
+        Mates->await();
     }
     for (const auto& EvaluationWorker : EvaluationWorkers) {
         EvaluationWorker->await();

@@ -104,11 +104,15 @@ void GarbageCollector::mainLoop() {
                 continue;
             }
 
-            // To avoid stack-overflow, manually expand the children.
             const uint16_t NumChildren = NodeToProcess->getNumChildren();
-            for (uint16_t I = 0; I < NumChildren; ++I) {
-                NodesToProcess.push(std::move(
-                    NodeToProcess->getEdge()[I].getTargetWithOwner()));
+            // Most moves were never expanded. Only published children need
+            // to be visited, even when there are holes in the expanded range.
+            const auto End = NodeToProcess->getExpandedEnd();
+            for (uint16_t I = 0; I < End; ++I) {
+                auto& E = NodeToProcess->getEdge()[I];
+                if (E.getTarget() != nullptr) {
+                    NodesToProcess.push(E.getTargetWithOwner());
+                }
             }
 
             NodeToProcess->getEdge().destroy(EA, NumChildren);

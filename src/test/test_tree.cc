@@ -237,6 +237,28 @@ TEST_F(SearchTree, RepeatedSfenRootWithoutHistoryIsReused) {
     EXPECT_EQ(Tree.getRoot()->getVisitsAndVirtualLoss(), 1U);
 }
 
+TEST_F(SearchTree, DifferentSfenOffsetInvalidatesProgressAndTerminalResults) {
+    const auto Shifted = io::sfen::StateBuilder::newState(
+        "lnsgkgsnl/1r5b1/ppppppppp/9/9/9/PPPPPPPPP/1B5R1/LNSGKGSNL b - 41");
+    ASSERT_EQ(Initial.getHash(), Shifted.getHash());
+    Tree.updateRoot(Initial)->updateTerminal(0.5f, 1.0f, true);
+    auto* Root = Tree.updateRoot(Shifted);
+    EXPECT_FALSE(Root->isSolved());
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 0U);
+    expectState(Shifted);
+}
+
+TEST_F(SearchTree, PromotedRootCanUseLargerMateBudget) {
+    auto* Root = expandRoot(Initial);
+    auto* Child = addChild(Root, 0, 12);
+    ASSERT_TRUE(Child->tryStartMateSearch());
+    Child->setSolverResult(core::Move16::MoveInvalid());
+    EXPECT_FALSE(Child->needsMateSearch());
+    Initial.doMove(Initial.getMove32FromMove16(Root->getEdge()[0].getMove()));
+    EXPECT_EQ(Tree.updateRoot(Initial), Child);
+    EXPECT_TRUE(Child->tryStartMateSearch());
+}
+
 TEST_F(SearchTree, DifferentMoveHistoryReplacesRoot) {
     auto First = io::sfen::StateBuilder::newState("startpos moves 7g7f");
     auto Other = io::sfen::StateBuilder::newState("startpos moves 2g2f");
