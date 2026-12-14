@@ -168,6 +168,9 @@ void Executor::setConfig(const commands::BoolConfig* Config) {
     } else if (Config->configurable() == commands::Configurable::BookEnabled) {
         CManager.setBookEnabled(Config->value());
     } else if (Config->configurable() ==
+               commands::Configurable::SaveWeightCache) {
+        CManager.setSaveWeightCache(Config->value());
+    } else if (Config->configurable() ==
                commands::Configurable::RepetitionBookAllowed) {
         CManager.setRepetitionBookAllowed(Config->value());
     } else if (Config->configurable() ==

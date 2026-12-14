@@ -85,6 +85,10 @@ void ContextManager::setWeightPath(const std::string& Path) {
     Context_->WeightPath = Path;
 }
 
+void ContextManager::setSaveWeightCache(bool Value) {
+    Context_->SaveWeightCache = Value;
+}
+
 void ContextManager::setBookEnabled(bool Value) {
     Context_->IsBookEnabled = Value;
 }

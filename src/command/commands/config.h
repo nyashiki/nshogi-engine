@@ -31,6 +31,7 @@ enum class Configurable {
     // Bool config.
     PonderEnabled,
     BookEnabled,
+    SaveWeightCache,
     RepetitionBookAllowed,
     NShogiExtensionLogEnabled,
 

@@ -42,6 +42,8 @@ class Context {
 
     const std::string& getWeightPath() const;
 
+    bool saveWeightCache() const;
+
     bool isBookEnabled() const;
 
     const std::string& getBookPath() const;
@@ -91,6 +93,7 @@ class Context {
     bool IsRepetitionBookAllowed = true;
 
     std::string WeightPath = "./res/model.onnx";
+    bool SaveWeightCache = true;
 
     bool IsBookEnabled = false;
     std::string Bookpath = "";

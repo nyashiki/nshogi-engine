@@ -60,6 +60,10 @@ const std::string& Context::getWeightPath() const {
     return WeightPath;
 }
 
+bool Context::saveWeightCache() const {
+    return SaveWeightCache;
+}
+
 bool Context::isBookEnabled() const {
     return IsBookEnabled;
 }

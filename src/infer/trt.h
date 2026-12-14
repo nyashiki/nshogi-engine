@@ -44,7 +44,8 @@ class TensorRT : public Infer {
     TensorRT(int GPUId, uint16_t BatchSize, uint16_t NumChannels);
     ~TensorRT() override;
 
-    void load(const std::string& Path, bool UseSerializedFileIfAvailable);
+    void load(const std::string& Path, bool UseSerializedFileIfAvailable,
+              bool SaveWeightCache = true);
 
     void computeNonBlocking(const ml::FeatureBitboard* Features,
                             std::size_t BatchSize, float* DstPolicy,

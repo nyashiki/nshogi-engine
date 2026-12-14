@@ -56,6 +56,7 @@ constexpr static const char* USI_OPTION_NUM_FEED_THREADS = "NumFeedThreads";
 constexpr static const char* USI_OPTION_BATCH_SIZE = "BatchSize";
 constexpr static const char* USI_OPTION_BOOK_ENABLED = "IsBookEnabled";
 constexpr static const char* USI_OPTION_WEIGHT_PATH = "WeightPath";
+constexpr static const char* USI_OPTION_SAVE_WEIGHT_CACHE = "SaveWeightCache";
 constexpr static const char* USI_OPTION_BOOK_PATH = "BookPath";
 constexpr static const char* USI_OPTION_EVAL_CACHE_MEMORY_MB =
     "EvalCacheMemoryMB";
@@ -91,6 +92,7 @@ void setupOption(const Context* C) {
     Option.addBoolOption(USI_OPTION_BOOK_ENABLED, C->isBookEnabled());
     Option.addFileNameOption(USI_OPTION_WEIGHT_PATH,
                              C->getWeightPath().c_str());
+    Option.addBoolOption(USI_OPTION_SAVE_WEIGHT_CACHE, C->saveWeightCache());
     Option.addFileNameOption(USI_OPTION_BOOK_PATH, C->getBookPath().c_str());
     Option.addIntOption(USI_OPTION_EVAL_CACHE_MEMORY_MB,
                         (int64_t)C->getEvalCacheMemoryMB(), 0LL, 1024 * 1024LL);
@@ -143,6 +145,9 @@ void isready() {
     Executor->pushCommand(std::make_shared<BoolConfig>(
         Configurable::BookEnabled,
         Option.getBoolOption(USI_OPTION_BOOK_ENABLED)));
+    Executor->pushCommand(std::make_shared<BoolConfig>(
+        Configurable::SaveWeightCache,
+        Option.getBoolOption(USI_OPTION_SAVE_WEIGHT_CACHE)));
     Executor->pushCommand(std::make_shared<BoolConfig>(
         Configurable::RepetitionBookAllowed,
         Option.getBoolOption(USI_OPTION_REPETITION_BOOK_ALLOWED)));

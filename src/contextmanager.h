@@ -55,6 +55,8 @@ class ContextManager {
 
     void setWeightPath(const std::string& Path);
 
+    void setSaveWeightCache(bool Value);
+
     void setBookEnabled(bool Value);
 
     void setRepetitionBookAllowed(bool Value);

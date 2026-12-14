@@ -108,8 +108,8 @@ TensorRT::~TensorRT() {
     Runtime.reset();
 }
 
-void TensorRT::load(const std::string& Path,
-                    bool UseSerializedFileIfAvailable) {
+void TensorRT::load(const std::string& Path, bool UseSerializedFileIfAvailable,
+                    bool SaveWeightCache) {
     const std::string SerializedPath = [&Path]() {
         std::stringstream SS;
         SS << std::hex << computeFileHash(Path) << ".serialized";
@@ -137,7 +137,7 @@ void TensorRT::load(const std::string& Path,
         BuilderConfig->setAvgTimingIterations(8);
         BuilderConfig->setBuilderOptimizationLevel(5);
         BuilderConfig->setMemoryPoolLimit(nvinfer1::MemoryPoolType::kWORKSPACE,
-                                          64ULL << 20);
+                                          256ULL << 20);
 
         BuilderConfig->setProfileStream(Stream);
 
@@ -170,12 +170,13 @@ void TensorRT::load(const std::string& Path,
         CudaEngine.reset(
             Runtime->deserializeCudaEngine(Plan->data(), Plan->size()));
 
-        // Save the serialized file.
-        std::unique_ptr<nvinfer1::IHostMemory> Serialized{
-            CudaEngine->serialize()};
-        std::ofstream SerializedOfs(SerializedPath, std::ios::binary);
-        SerializedOfs.write(reinterpret_cast<char*>(Serialized->data()),
-                            (std::streamsize)Serialized->size());
+        if (SaveWeightCache) {
+            std::unique_ptr<nvinfer1::IHostMemory> Serialized{
+                CudaEngine->serialize()};
+            std::ofstream SerializedOfs(SerializedPath, std::ios::binary);
+            SerializedOfs.write(reinterpret_cast<char*>(Serialized->data()),
+                                (std::streamsize)Serialized->size());
+        }
     } else {
         SerializedIfs.seekg(0, std::ios_base::end);
         const std::size_t FileSize = (std::size_t)SerializedIfs.tellg();

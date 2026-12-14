@@ -83,7 +83,7 @@ void EvaluationWorker::initializationTask() {
 #elif defined(EXECUTOR_TRT)
     auto TRT = std::make_unique<infer::TensorRT>(
         GPUId_, BatchSizeMax, global_config::FeatureType::size());
-    TRT->load(PContext->getWeightPath(), true);
+    TRT->load(PContext->getWeightPath(), true, PContext->saveWeightCache());
     TRT->resetGPU();
     Infer = std::move(TRT);
 #endif
