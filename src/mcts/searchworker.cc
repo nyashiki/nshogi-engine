@@ -740,7 +740,8 @@ bool SearchWorkerMaster::checkMemoryBudget() const {
 }
 
 bool SearchWorkerMaster::checkThinkingTimeBudget(uint64_t Elapsed) const {
-    if (Elapsed >= PContext->getMaximumThinkingTimeMilliseconds()) {
+    const uint32_t Maximum = PContext->getMaximumThinkingTimeMilliseconds();
+    if (Maximum > 0 && Elapsed >= Maximum) {
         return true;
     }
 

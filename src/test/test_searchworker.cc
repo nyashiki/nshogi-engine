@@ -332,6 +332,7 @@ TEST_F(UCBSelection, MasterStopsAtTheFirstActiveNodeLimit) {
         return Root->getVisitsAndVirtualLoss();
     };
 
+    EXPECT_EQ(Context.getContext()->getMaximumThinkingTimeMilliseconds(), 0U);
     EXPECT_EQ(Context.getContext()->getMaxNodes(), 0U);
     EXPECT_EQ(Search(2), 2U);
     Context.setMaxNodes(4);
@@ -414,7 +415,7 @@ class PausingFinalPVLogger : public PVRecordingLogger {
 TEST_F(UCBSelection, StopIsIssuedOnlyOncePerSearch) {
     auto* Root = makeRoot();
     ContextManager Context;
-    Context.setMaximumThinkinTimeMilliSeconds(0);
+    Context.setThinkingTimeMargin(1);
     auto Logger = std::make_shared<PausingFinalPVLogger>();
     std::atomic<int> Calls{0};
     std::promise<void> FirstCallback, SecondCallback;
@@ -435,7 +436,7 @@ TEST_F(UCBSelection, StopIsIssuedOnlyOncePerSearch) {
         Logger);
     MasterPtr = &Master;
     Master.updateRoot(Initial, Config, Root);
-    Master.setLimit(NoLimit);
+    Master.setLimit(Limit{.ByoyomiMilliSeconds = 1});
     Master.start();
     ASSERT_TRUE(Logger->Gate.awaitEntry());
     ASSERT_EQ(FirstDone.wait_for(std::chrono::seconds(1)),
@@ -462,7 +463,7 @@ TEST_F(UCBSelection, StopIsIssuedOnlyOncePerSearch) {
 TEST_F(UCBSelection, AwaitIncludesStopCallbackAfterLoopBecomesIdle) {
     auto* Root = makeRoot();
     ContextManager Context;
-    Context.setMaximumThinkinTimeMilliSeconds(0);
+    Context.setThinkingTimeMargin(1);
     auto Logger = std::make_shared<PVRecordingLogger>();
     StopGate CallbackGate;
     std::atomic<bool> CallbackFinished{false};
@@ -478,7 +479,7 @@ TEST_F(UCBSelection, AwaitIncludesStopCallbackAfterLoopBecomesIdle) {
         Logger);
     MasterPtr = &Master;
     Master.updateRoot(Initial, Config, Root);
-    Master.setLimit(NoLimit);
+    Master.setLimit(Limit{.ByoyomiMilliSeconds = 1});
     Master.start();
     ASSERT_TRUE(CallbackGate.awaitEntry());
     // Deliberately await only the loop to establish that Idle alone is not
@@ -529,8 +530,7 @@ TEST_P(PVPublication, ReadsOnlyEvaluatedNodes) {
 
     ContextManager Context;
     // Stop before a descent, but exercise the real master's final PV log.
-    Context.setMinimumThinkinTimeMilliSeconds(0);
-    Context.setMaximumThinkinTimeMilliSeconds(0);
+    Context.setThinkingTimeMargin(1);
     auto Logger = std::make_shared<PVRecordingLogger>();
     mcts::SearchWorkerMaster* MasterPtr = nullptr;
     {
@@ -539,7 +539,7 @@ TEST_P(PVPublication, ReadsOnlyEvaluatedNodes) {
             nullptr, &Stat, [&]() { MasterPtr->stop(); }, Logger);
         MasterPtr = &Master;
         Master.updateRoot(Initial, Config, Root);
-        Master.setLimit(NoLimit);
+        Master.setLimit(Limit{.ByoyomiMilliSeconds = 1});
         Master.start();
         Master.await();
     }

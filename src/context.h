@@ -75,7 +75,7 @@ class Context {
     bool ReuseTree = true;
 
     uint32_t MinimumThinkingTimeMilliSeconds = 0;
-    uint32_t MaximumThinkingTimeMilliSeconds = 60 * 60 * 1000; // one hour.
+    uint32_t MaximumThinkingTimeMilliSeconds = 0; // No per-move time cap.
     uint64_t MaxNodes = 0;
 
     std::size_t NumGPUs = 1;
