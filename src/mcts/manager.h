@@ -80,6 +80,7 @@ class Manager {
 
     void doSupervisorWork(bool CallCackback);
 
+    void startSearchWorkers(Node* Root);
     void stopWorkers();
     void awaitWorkers();
     core::Move32 getBestmove(Node* Root);

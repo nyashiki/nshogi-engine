@@ -318,9 +318,10 @@ TEST_F(UCBSelection, MasterStopsAtTheFirstActiveNodeLimit) {
     // Each descent finishes in one ply without an evaluation worker.
     Config.MaxPly = Initial.getPly() + 1;
     ContextManager Context;
+    auto Logger = std::make_shared<PVRecordingLogger>();
     mcts::SearchWorkerMaster Master(
         Context.getContext(), nullptr, &Allocator, &Allocator, nullptr, nullptr,
-        &Stat, [&]() { Master.stop(); }, std::make_shared<PVRecordingLogger>());
+        &Stat, [&]() { Master.stop(); }, Logger);
     auto Search = [&](uint64_t NumNodes) {
         Limit Lim;
         Lim.NumNodes = NumNodes;
@@ -335,11 +336,38 @@ TEST_F(UCBSelection, MasterStopsAtTheFirstActiveNodeLimit) {
     EXPECT_EQ(Search(2), 2U);
     Context.setMaxNodes(4);
     EXPECT_EQ(Search(3), 3U);
-    EXPECT_EQ(Search(6), 4U);
-    Context.setMaxNodes(5);
-    EXPECT_EQ(Search(0), 5U);
+    EXPECT_EQ(Search(10), 7U);
+    EXPECT_EQ(Search(0), 11U);
+    ASSERT_FALSE(Logger->Logs.empty());
+    EXPECT_EQ(Logger->Logs.back().NumNodes, 4U);
+}
+
+TEST_F(UCBSelection, ReusedRootCanReplaceThePreviousMoveWithMate) {
+    auto State = io::sfen::StateBuilder::newState(
+        "9/7B1/9/6K1k/9/7GP/9/9/9 b - 1");
+    const auto Quiet = io::sfen::sfenToMove32(State.getPosition(), "3d4d");
+    const auto Mate = io::sfen::sfenToMove32(State.getPosition(), "1f1e");
+    auto* Root = Tree.updateRoot(State, false);
+    Config.MaxPly = State.getPly() + 1;
+    const std::array Moves{Quiet, Mate};
+    ASSERT_EQ(Root->expand(Moves, &Allocator), 2);
+    const float Policy[] = {0.6f, 0.4f};
+    Root->setEvaluation(Policy, 0.5f, 0.0f);
+    Root->updateAncestors<false>(0.5f, 0.0f);
+    Worker.updateRoot(State, Config, Root);
+    Worker.doTask();
+    ASSERT_EQ(Root->mostPromisingEdge()->getMove(), core::Move16(Quiet));
+
+    ContextManager Context;
     Context.setMaxNodes(1);
-    EXPECT_EQ(Search(0), 5U);
+    mcts::SearchWorkerMaster Master(
+        Context.getContext(), nullptr, &Allocator, &Allocator, nullptr, nullptr,
+        &Stat, [&]() { Master.stop(); }, std::make_shared<PVRecordingLogger>());
+    Master.updateRoot(State, Config, Tree.updateRoot(State));
+    Master.setLimit(NoLimit);
+    Master.start();
+    Master.await();
+    EXPECT_EQ(Root->mostPromisingEdge()->getMove(), core::Move16(Mate));
 }
 
 struct StopGate {

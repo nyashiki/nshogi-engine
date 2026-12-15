@@ -95,6 +95,7 @@ class SearchWorkerMaster : public SearchWorker {
     void setLimit(const engine::Limit& L);
 
     void start() override;
+    void start(uint64_t InitialVisits);
     // Wait for both the search loop and its asynchronous stop callback.
     void await() override;
     bool doTask() override;

@@ -566,6 +566,10 @@ void SearchWorkerMaster::setLimit(const engine::Limit& L) {
 }
 
 void SearchWorkerMaster::start() {
+    start(RootNode->getVisitsAndVirtualLoss() & Node::VisitMask);
+}
+
+void SearchWorkerMaster::start(uint64_t InitialVisits) {
     // The stop callback reads/resets ToCallCallback under this mutex too.
     std::lock_guard<std::mutex> Lock(Mutex);
     assert(!ToCallCallback);
@@ -573,7 +577,7 @@ void SearchWorkerMaster::start() {
     MadeUpCheckElapsedPrevious = 0;
     BestEdgePrevious = nullptr;
     VisitsPrevious.clear();
-    NumNodesAtStart = RootNode->getVisitsAndVirtualLoss() & Node::VisitMask;
+    NumNodesAtStart = InitialVisits;
     LogOutputPrevious = 0;
     CallbackCalled.store(false, std::memory_order_release);
 
@@ -639,7 +643,7 @@ logger::PVLog SearchWorkerMaster::getPVLog() const {
     Node* N = RootNode;
 
     const auto Stats = N->getSearchStats();
-    Log.NumNodes = Stats.Visits;
+    Log.NumNodes = Stats.Visits - NumNodesAtStart;
     Log.CurrentSideToMove = RootSideToMove;
     Log.SolvedGameEndPly = N->getPlyToTerminalSolved();
     if (Log.SolvedGameEndPly > 0) {
@@ -689,8 +693,7 @@ void SearchWorkerMaster::dumpPVLog(uint64_t Elapsed) const {
     Log.ElapsedMilliSeconds = (uint32_t)Elapsed;
     if (Elapsed > 0) {
         Log.NodesPerSecond =
-            (uint64_t)((double)(Log.NumNodes - NumNodesAtStart) * 1000ULL /
-                       (double)Elapsed);
+            (uint64_t)((double)Log.NumNodes * 1000ULL / (double)Elapsed);
     }
 
     Logger->printPVLog(Log);
@@ -708,8 +711,10 @@ bool SearchWorkerMaster::checkNodeLimit() const {
 
     const uint64_t Visits =
         RootNode->getVisitsAndVirtualLoss() & Node::VisitMask;
+    // Limit.NumNodes targets the total root visits. MaxNodes gives each
+    // search its own budget, even after pondering or promoting a child.
     return (Limit.NumNodes > 0 && Visits >= Limit.NumNodes) ||
-           (MaxNodes > 0 && Visits >= MaxNodes);
+           (MaxNodes > 0 && Visits - NumNodesAtStart >= MaxNodes);
 }
 
 bool SearchWorkerMaster::checkMemoryBudget() const {

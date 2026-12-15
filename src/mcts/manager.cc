@@ -327,10 +327,7 @@ void Manager::doSupervisorWork(bool CallCallback) {
         EvaluationWorker->start();
     }
     SWorkerMaster->enableImmediateLog();
-    for (const auto& SearchWorker : SearchWorkers) {
-        SearchWorker->updateRoot(*CurrentState, *StateConfig, RootNode);
-        SearchWorker->start();
-    }
+    startSearchWorkers(RootNode);
 
     {
         std::lock_guard<std::mutex> Lock(MutexStatus);
@@ -444,11 +441,7 @@ void Manager::doSupervisorWork(bool CallCallback) {
                     EvaluationWorker->start();
                 }
                 SWorkerMaster->disableImmediateLog();
-                for (const auto& SearchWorker : SearchWorkers) {
-                    SearchWorker->updateRoot(*CurrentState, *StateConfig,
-                                             RootNodePondering);
-                    SearchWorker->start();
-                }
+                startSearchWorkers(RootNodePondering);
             }
         }
 
@@ -461,6 +454,21 @@ void Manager::doSupervisorWork(bool CallCallback) {
         }
     }
     CVStatus.notify_all();
+}
+
+void Manager::startSearchWorkers(Node* Root) {
+    // The master starts last. Count visits made by the other workers while
+    // it is starting, but exclude visits inherited from the previous search.
+    const uint64_t InitialVisits =
+        Root->getVisitsAndVirtualLoss() & Node::VisitMask;
+    for (const auto& Worker : SearchWorkers) {
+        Worker->updateRoot(*CurrentState, *StateConfig, Root);
+        if (Worker.get() == SWorkerMaster) {
+            SWorkerMaster->start(InitialVisits);
+        } else {
+            Worker->start();
+        }
+    }
 }
 
 void Manager::stopWorkers() {
