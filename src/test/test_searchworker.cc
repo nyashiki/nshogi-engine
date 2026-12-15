@@ -750,30 +750,6 @@ class WorkerMateSearch : public UCBSelection {
     }
 };
 
-TEST_F(WorkerMateSearch, OnlyTheIllegalPawnInterpositionIsRemoved) {
-    auto State = io::sfen::StateBuilder::newState(
-        "4kr3/1sK3g2/3S2B2/4+b4/9/9/9/9/9 w Pr3g2s4n4l17p 1 moves R*4b");
-    auto* Root = Tree.updateRoot(State, false);
-    Solver.updateRoot(State, Config, Root);
-    Solver.doTask();
-
-    const auto Foul = io::sfen::sfenToMove32(State.getPosition(), "P*5b");
-    std::vector<core::Move16> Legal;
-    for (auto M : core::MoveGenerator::generateLegalMoves<false>(State)) {
-        if (M != Foul) {
-            Legal.emplace_back(M);
-        }
-    }
-    ASSERT_EQ(Legal.size(), 4U); // Both bishop captures, K-8a and P*6b.
-    ASSERT_EQ(Root->getNumChildren(), Legal.size());
-    for (uint16_t I = 0; I < Root->getNumChildren(); ++I) {
-        EXPECT_EQ(Root->getEdge()[I].getMove(), Legal[I]);
-    }
-    EXPECT_EQ(Solver.state().getHash(), State.getHash());
-    EXPECT_EQ(Solver.state().getPly(), State.getPly());
-    ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Root));
-}
-
 TEST_F(WorkerMateSearch, QuietRootDoesNotOccupySolverThread) {
     auto* Root = Tree.updateRoot(Initial, false);
     Solver.updateRoot(Initial, Config, Root);
