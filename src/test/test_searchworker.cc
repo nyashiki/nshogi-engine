@@ -313,6 +313,35 @@ class PVRecordingLogger : public logger::Logger {
     }
 };
 
+TEST_F(UCBSelection, MasterStopsAtTheFirstActiveNodeLimit) {
+    auto* Root = makeRoot();
+    // Each descent finishes in one ply without an evaluation worker.
+    Config.MaxPly = Initial.getPly() + 1;
+    ContextManager Context;
+    mcts::SearchWorkerMaster Master(
+        Context.getContext(), nullptr, &Allocator, &Allocator, nullptr, nullptr,
+        &Stat, [&]() { Master.stop(); }, std::make_shared<PVRecordingLogger>());
+    auto Search = [&](uint64_t NumNodes) {
+        Limit Lim;
+        Lim.NumNodes = NumNodes;
+        Master.updateRoot(Initial, Config, Root);
+        Master.setLimit(Lim);
+        Master.start();
+        Master.await();
+        return Root->getVisitsAndVirtualLoss();
+    };
+
+    EXPECT_EQ(Context.getContext()->getMaxNodes(), 0U);
+    EXPECT_EQ(Search(2), 2U);
+    Context.setMaxNodes(4);
+    EXPECT_EQ(Search(3), 3U);
+    EXPECT_EQ(Search(6), 4U);
+    Context.setMaxNodes(5);
+    EXPECT_EQ(Search(0), 5U);
+    Context.setMaxNodes(1);
+    EXPECT_EQ(Search(0), 5U);
+}
+
 struct StopGate {
     std::mutex Mutex;
     std::condition_variable CV;

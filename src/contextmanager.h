@@ -29,6 +29,8 @@ class ContextManager {
 
     void setMaximumThinkinTimeMilliSeconds(uint32_t Value);
 
+    void setMaxNodes(uint64_t Value);
+
     void setNumGPUs(std::size_t GPUs);
 
     void setNumSearchThreads(std::size_t NumThreads);

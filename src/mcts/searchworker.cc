@@ -701,13 +701,15 @@ bool SearchWorkerMaster::isRootSolved() const {
 }
 
 bool SearchWorkerMaster::checkNodeLimit() const {
-    if (Limit.NumNodes == 0) {
+    const uint64_t MaxNodes = PContext->getMaxNodes();
+    if (Limit.NumNodes == 0 && MaxNodes == 0) {
         return false;
     }
 
     const uint64_t Visits =
         RootNode->getVisitsAndVirtualLoss() & Node::VisitMask;
-    return Visits >= Limit.NumNodes;
+    return (Limit.NumNodes > 0 && Visits >= Limit.NumNodes) ||
+           (MaxNodes > 0 && Visits >= MaxNodes);
 }
 
 bool SearchWorkerMaster::checkMemoryBudget() const {

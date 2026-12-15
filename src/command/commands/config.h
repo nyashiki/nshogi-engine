@@ -48,6 +48,7 @@ enum class Configurable {
     ThinkingTimeMargin,
     MinimumThinkingTime,
     MaximumThinkingTime,
+    MaxNodes,
 
     // Double config.
     BlackDrawValue,

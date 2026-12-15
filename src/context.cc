@@ -24,6 +24,10 @@ uint32_t Context::getMaximumThinkingTimeMilliseconds() const {
     return MaximumThinkingTimeMilliSeconds;
 }
 
+uint64_t Context::getMaxNodes() const {
+    return MaxNodes;
+}
+
 std::size_t Context::getNumGPUs() const {
     return NumGPUs;
 }

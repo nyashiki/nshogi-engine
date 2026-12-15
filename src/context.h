@@ -24,6 +24,8 @@ class Context {
 
     uint32_t getMaximumThinkingTimeMilliseconds() const;
 
+    uint64_t getMaxNodes() const;
+
     std::size_t getNumGPUs() const;
 
     std::size_t getNumSearchThreads() const;
@@ -71,6 +73,7 @@ class Context {
 
     uint32_t MinimumThinkingTimeMilliSeconds = 0;
     uint32_t MaximumThinkingTimeMilliSeconds = 60 * 60 * 1000; // one hour.
+    uint64_t MaxNodes = 0;
 
     std::size_t NumGPUs = 1;
     std::size_t NumSearchThreads = 2;

@@ -68,6 +68,7 @@ constexpr static const char* USI_OPTION_MINIMUM_THINKING_TIME =
     "MinimumThinkingTimeMilliSeconds";
 constexpr static const char* USI_OPTION_MAXIMUM_THINKING_TIME =
     "MaximumThinkingTimeMilliSeconds";
+constexpr static const char* USI_OPTION_MAX_NODES = "MaxNodes";
 constexpr static const char* USI_OPTION_REPETITION_BOOK_ALLOWED =
     "RepetitionBookAllowed";
 constexpr static const char* USI_OPTION_NSHOGI_EXTENSION_LOG_ENABLED =
@@ -106,6 +107,8 @@ void setupOption(const Context* C) {
     Option.addIntOption(USI_OPTION_MAXIMUM_THINKING_TIME,
                         (int)C->getMaximumThinkingTimeMilliseconds(), 0,
                         9999999);
+    Option.addIntOption(USI_OPTION_MAX_NODES, (int64_t)C->getMaxNodes(), 0,
+                        mcts::Node::VisitMask);
     Option.addBoolOption(USI_OPTION_REPETITION_BOOK_ALLOWED,
                          C->isRepetitionBookAllowed());
     Option.addBoolOption(USI_OPTION_NSHOGI_EXTENSION_LOG_ENABLED,
@@ -191,6 +194,8 @@ void isready() {
     Executor->pushCommand(std::make_shared<IntegerConfig>(
         Configurable::MaximumThinkingTime,
         Option.getIntOption(USI_OPTION_MAXIMUM_THINKING_TIME)));
+    Executor->pushCommand(std::make_shared<IntegerConfig>(
+        Configurable::MaxNodes, Option.getIntOption(USI_OPTION_MAX_NODES)));
 
     Executor->pushCommand(std::make_shared<StringConfig>(
         Configurable::WeightPath,

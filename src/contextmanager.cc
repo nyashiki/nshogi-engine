@@ -32,6 +32,10 @@ void ContextManager::setMaximumThinkinTimeMilliSeconds(uint32_t Value) {
     Context_->MaximumThinkingTimeMilliSeconds = Value;
 }
 
+void ContextManager::setMaxNodes(uint64_t Value) {
+    Context_->MaxNodes = Value;
+}
+
 void ContextManager::setNumGPUs(std::size_t GPUs) {
     Context_->NumGPUs = GPUs;
 }

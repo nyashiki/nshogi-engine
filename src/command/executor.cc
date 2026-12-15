@@ -185,6 +185,9 @@ void Executor::setConfig(const commands::IntegerConfig* Config) {
     } else if (Config->configurable() ==
                commands::Configurable::MaximumThinkingTime) {
         CManager.setMaximumThinkinTimeMilliSeconds((uint32_t)Config->value());
+    } else if (Config->configurable() == commands::Configurable::MaxNodes) {
+        const int64_t MaxNodes = Config->value();
+        CManager.setMaxNodes(MaxNodes > 0 ? (uint64_t)MaxNodes : 0);
     } else if (Config->configurable() == commands::Configurable::MaxPly) {
         StateConfig->MaxPly = (uint16_t)Config->value();
     } else if (Config->configurable() == commands::Configurable::NumGPUs) {
