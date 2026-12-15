@@ -30,6 +30,7 @@ enum class ConfigType {
 enum class Configurable {
     // Bool config.
     PonderEnabled,
+    ReuseTree,
     BookEnabled,
     SaveWeightCache,
     RepetitionBookAllowed,

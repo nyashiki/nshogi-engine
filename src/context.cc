@@ -16,6 +16,10 @@ bool Context::isPonderingEnabled() const {
     return IsPonderingEnabled;
 }
 
+bool Context::reuseTree() const {
+    return ReuseTree;
+}
+
 uint32_t Context::getMinimumThinkingTimeMilliseconds() const {
     return MinimumThinkingTimeMilliSeconds;
 }

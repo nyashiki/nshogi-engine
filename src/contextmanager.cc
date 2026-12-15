@@ -24,6 +24,10 @@ void ContextManager::setIsPonderingEnabled(bool Value) {
     Context_->IsPonderingEnabled = Value;
 }
 
+void ContextManager::setReuseTree(bool Value) {
+    Context_->ReuseTree = Value;
+}
+
 void ContextManager::setMinimumThinkinTimeMilliSeconds(uint32_t Value) {
     Context_->MinimumThinkingTimeMilliSeconds = Value;
 }

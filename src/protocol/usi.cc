@@ -46,6 +46,7 @@ namespace {
 constexpr static const char* USI_OPTION_MAX_PLY = "USI_MaxPly";
 constexpr static const char* USI_OPTION_HASH = "USI_Hash";
 constexpr static const char* USI_OPTION_PONDER = "USI_Ponder";
+constexpr static const char* USI_OPTION_REUSE_TREE = "ReuseTree";
 constexpr static const char* USI_OPTION_NUM_GPUS = "NumGPUs";
 constexpr static const char* USI_OPTION_NUM_SEARCH_THREADS = "NumSearchThreads";
 constexpr static const char* USI_OPTION_NUM_EVALUATION_THREADS_PER_GPU =
@@ -79,6 +80,7 @@ void setupOption(const Context* C) {
     Option.addIntOption(USI_OPTION_HASH, (int64_t)C->getAvailableMemoryMB(),
                         1024LL, 1024 * 1024LL);
     Option.addBoolOption(USI_OPTION_PONDER, C->isPonderingEnabled());
+    Option.addBoolOption(USI_OPTION_REUSE_TREE, C->reuseTree());
     Option.addIntOption(USI_OPTION_NUM_GPUS, (int64_t)C->getNumGPUs(), 1, 16);
     Option.addIntOption(USI_OPTION_NUM_SEARCH_THREADS,
                         (int64_t)C->getNumSearchThreads(), 1, 2048);
@@ -145,6 +147,8 @@ void isready() {
 
     Executor->pushCommand(std::make_shared<BoolConfig>(
         Configurable::PonderEnabled, Option.getBoolOption(USI_OPTION_PONDER)));
+    Executor->pushCommand(std::make_shared<BoolConfig>(
+        Configurable::ReuseTree, Option.getBoolOption(USI_OPTION_REUSE_TREE)));
     Executor->pushCommand(std::make_shared<BoolConfig>(
         Configurable::BookEnabled,
         Option.getBoolOption(USI_OPTION_BOOK_ENABLED)));

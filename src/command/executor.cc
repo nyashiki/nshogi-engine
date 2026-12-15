@@ -165,6 +165,8 @@ void Executor::executeCommand(const commands::Reset*) {
 void Executor::setConfig(const commands::BoolConfig* Config) {
     if (Config->configurable() == commands::Configurable::PonderEnabled) {
         CManager.setIsPonderingEnabled(Config->value());
+    } else if (Config->configurable() == commands::Configurable::ReuseTree) {
+        CManager.setReuseTree(Config->value());
     } else if (Config->configurable() == commands::Configurable::BookEnabled) {
         CManager.setBookEnabled(Config->value());
     } else if (Config->configurable() ==

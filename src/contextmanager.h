@@ -25,6 +25,8 @@ class ContextManager {
 
     void setIsPonderingEnabled(bool Value);
 
+    void setReuseTree(bool Value);
+
     void setMinimumThinkinTimeMilliSeconds(uint32_t Value);
 
     void setMaximumThinkinTimeMilliSeconds(uint32_t Value);

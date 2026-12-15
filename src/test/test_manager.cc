@@ -289,6 +289,39 @@ TEST_P(ManagerSwitch, BookStopDoesNotCancelTheFollowingSearch) {
     }
 }
 
+TEST_P(ManagerSwitch, TreeReuseControlsInheritedVisits) {
+    for (bool Reuse : {true, false}) {
+        SCOPED_TRACE(Reuse);
+        ContextManager C;
+        configure(C, GetParam());
+        EXPECT_TRUE(C.getContext()->reuseTree());
+        C.setReuseTree(Reuse);
+        C.setNumSearchThreads(1);
+        C.setMaxNodes(64);
+        C.setThinkingTimeMargin(500);
+        auto State = core::StateBuilder::getInitialState();
+        core::StateConfig Config;
+        Replies Completed;
+        mcts::Manager Manager(C.getContext(), std::make_shared<SilentLogger>());
+        Manager.thinkNextMove(State, Config, NoLimit,
+                              [&](auto Move) { Completed.add(0, Move); });
+        ASSERT_TRUE(Completed.awaitSize(1));
+        State.doMove(Completed.Moves.front().second);
+
+        // Stop before the first descent so only inherited visits are visible.
+        Limit Immediate;
+        Immediate.ByoyomiMilliSeconds = 100;
+        Manager.thinkNextMove(
+            State, Config, Immediate,
+            [&](auto Move) { Completed.add(1, Move); },
+            [Reuse](auto* Tree) {
+                EXPECT_EQ(Tree->getRoot()->getVisitsAndVirtualLoss() > 0,
+                          Reuse);
+            });
+        ASSERT_TRUE(Completed.awaitSize(2));
+    }
+}
+
 TEST_P(ManagerSwitch, ResetDrainsThinkingOrPondering) {
     ContextManager C;
     configure(C, GetParam());

@@ -96,7 +96,8 @@ void Manager::thinkNextMove(const core::State& State,
             Status = ManagerStatus::Busy;
         }
         CurrentState = std::make_unique<core::State>(State.clone());
-        ReuseTree = StateConfig && StateConfig->MaxPly == Config.MaxPly &&
+        ReuseTree = PContext->reuseTree() && StateConfig &&
+                    StateConfig->MaxPly == Config.MaxPly &&
                     StateConfig->Rule == Config.Rule &&
                     StateConfig->BlackDrawValue == Config.BlackDrawValue &&
                     StateConfig->WhiteDrawValue == Config.WhiteDrawValue;
@@ -410,7 +411,7 @@ void Manager::doSupervisorWork(bool CallCallback) {
     // to release the previous root node.
     if (!BestMove.isNone() && !BestMove.isWin()) {
         CurrentState->doMove(BestMove);
-        SearchTree->updateRoot(*CurrentState);
+        SearchTree->updateRoot(*CurrentState, PContext->reuseTree());
     }
 
     if (CallCallback) {
