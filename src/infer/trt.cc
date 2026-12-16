@@ -143,7 +143,7 @@ void TensorRT::load(const std::string& Path, bool UseSerializedFileIfAvailable,
 
         auto Profile = Builder->createOptimizationProfile();
 
-        if constexpr (global_config::ChannelsFirst) {
+        if constexpr (global_config::ChannelsFirstInput) {
             Profile->setDimensions("input", nvinfer1::OptProfileSelector::kMIN,
                                    nvinfer1::Dims4{1, NumC, 9, 9});
             Profile->setDimensions("input", nvinfer1::OptProfileSelector::kOPT,
@@ -248,7 +248,7 @@ void TensorRT::computeNonBlocking(const ml::FeatureBitboard* Features,
         cudaGraphLaunch(CudaGraphExec[BatchSize > (BatchSizeM + 1) / 2],
                         Stream);
     } else {
-        if constexpr (global_config::ChannelsFirst) {
+        if constexpr (global_config::ChannelsFirstInput) {
             Context->setInputShape(
                 "input", nvinfer1::Dims4{(int32_t)BatchSize, NumC, 9, 9});
         } else {
@@ -256,7 +256,7 @@ void TensorRT::computeNonBlocking(const ml::FeatureBitboard* Features,
                 "input", nvinfer1::Dims4{(int32_t)BatchSize, 9, 9, NumC});
         }
 
-        cuda::extractBits<global_config::ChannelsFirst>(
+        cuda::extractBits<global_config::ChannelsFirstInput>(
             reinterpret_cast<float*>(DeviceInputExtracted),
             reinterpret_cast<uint64_t*>(DeviceInput), (int)BatchSize, (int)NumC,
             Stream);
@@ -295,7 +295,7 @@ void TensorRT::resetGPU() {
 
 void TensorRT::makeCudaGraph() {
     { // Cuda graph for half batch size.
-        if constexpr (global_config::ChannelsFirst) {
+        if constexpr (global_config::ChannelsFirstInput) {
             if (!Context->setInputShape(
                     "input", nvinfer1::Dims4{(int32_t)(BatchSizeM + 1) / 2,
                                              NumC, 9, 9})) {
@@ -317,7 +317,7 @@ void TensorRT::makeCudaGraph() {
 
         cudaStreamBeginCapture(Stream, cudaStreamCaptureModeThreadLocal);
 
-        cuda::extractBits<global_config::ChannelsFirst>(
+        cuda::extractBits<global_config::ChannelsFirstInput>(
             reinterpret_cast<float*>(DeviceInputExtracted),
             reinterpret_cast<uint64_t*>(DeviceInput), (int)(BatchSizeM + 1) / 2,
             (int)NumC, Stream);
@@ -335,7 +335,7 @@ void TensorRT::makeCudaGraph() {
     }
 
     { // Cuda graph for full batch size.
-        if constexpr (global_config::ChannelsFirst) {
+        if constexpr (global_config::ChannelsFirstInput) {
             if (!Context->setInputShape(
                     "input",
                     nvinfer1::Dims4{(int32_t)BatchSizeM, NumC, 9, 9})) {
@@ -357,7 +357,7 @@ void TensorRT::makeCudaGraph() {
 
         cudaStreamBeginCapture(Stream, cudaStreamCaptureModeGlobal);
 
-        cuda::extractBits<global_config::ChannelsFirst>(
+        cuda::extractBits<global_config::ChannelsFirstInput>(
             reinterpret_cast<float*>(DeviceInputExtracted),
             reinterpret_cast<uint64_t*>(DeviceInput), (int)BatchSizeM,
             (int)NumC, Stream);

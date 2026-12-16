@@ -108,7 +108,7 @@ void Frame::setEvaluation(const float* Policy, float WinRate, float DrawRate) {
             LegalPolicyLogits[I] = Policy[I];
         } else {
             const std::size_t MoveIndex =
-                ml::getMoveIndex<global_config::ChannelsFirst>(
+                ml::getMoveIndex<global_config::ChannelsFirstOutput>(
                     State->getSideToMove(),
                     NodeToEvaluate->getEdge()[I].getMove());
             LegalPolicyLogits[I] = Policy[MoveIndex];

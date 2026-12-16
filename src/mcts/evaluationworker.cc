@@ -211,7 +211,7 @@ std::unique_ptr<Batch> EvaluationWorker::doInference() {
         float* Dst = LegalPolicies.get() + PolicyOffsets[I];
         for (uint16_t J = 0; J < NumChildren; ++J) {
             const std::size_t MoveIndex =
-                ml::getMoveIndex<global_config::ChannelsFirst>(
+                ml::getMoveIndex<global_config::ChannelsFirstOutput>(
                     PendingSideToMoves[I], N->getEdge()[J].getMove());
             Dst[J] = Src[MoveIndex];
         }

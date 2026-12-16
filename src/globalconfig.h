@@ -17,7 +17,8 @@ namespace engine {
 namespace global_config {
 
 using FeatureType = evaluate::preset::SimpleFeatures;
-constexpr bool ChannelsFirst = true;
+constexpr bool ChannelsFirstInput = true;
+constexpr bool ChannelsFirstOutput = true;
 
 } // namespace global_config
 } // namespace engine
