@@ -398,7 +398,8 @@ bool SearchWorker::doTask() {
                                ? Config.BlackDrawValue
                                : Config.WhiteDrawValue);
 
-    // Only rule-terminal repetitions become alternatives for later backups.
+    // Solve ordinary draws on the first repeat. Tree::updateRoot discards
+    // repetition leaves so the same position can be searched as the root.
     if (LeafNode != RootNode) {
         const auto RS = State->getRepetitionStatus();
         if (RS != core::RepetitionStatus::NoRepetition) {
@@ -412,7 +413,7 @@ bool SearchWorker::doTask() {
                     Status == core::RepetitionStatus::SuperiorRepetition;
                 LeafNode->setRepetitionStatus(Status);
                 LeafNode->updateTerminal(Draw ? 0.5f : (float)Win, (float)Draw,
-                                         Proven);
+                                         Proven || Draw);
                 PStat->incrementNumRepetition();
                 return false;
             }

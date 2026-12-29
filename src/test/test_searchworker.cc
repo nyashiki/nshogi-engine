@@ -217,7 +217,7 @@ TEST_F(UCBSelection, PendingOrPredictedDrawIsStillSearchable) {
     EXPECT_EQ(Draw->getVisitsAndVirtualLoss(), 1U);
 }
 
-TEST_F(UCBSelection, OnlyRuleTerminalRepetitionsAreProven) {
+TEST_F(UCBSelection, FirstRepeatSolvesDrawButChecksNeedFourOccurrences) {
     const std::string Cycle = " 5i6h 5a6b 6h5i 6b5a";
     const std::string Checks =
         "l1R3Rnk/4K1spl/2ngsg1P1/pp4P1p/3PB4/"
@@ -225,7 +225,8 @@ TEST_F(UCBSelection, OnlyRuleTerminalRepetitionsAreProven) {
         "4c4b 5b6a 6c6b 6a5a 6b5b 5a6a 5b6b 6a5a 6b5b 5a6a 5b6b";
     for (const auto& [Sfen, Draw, Win] :
          std::vector<std::tuple<std::string, bool, bool>>{
-             {"startpos moves" + Cycle, false, false},
+             {"startpos moves" + Cycle, true, false},
+             {"startpos moves" + Cycle + Cycle, true, false},
              {"startpos moves" + Cycle + Cycle + Cycle, true, false},
              {Checks, false, false},
              {Checks + " 6a5a 6b5b 5a6a 5b6b", false, true}}) {
@@ -248,7 +249,15 @@ TEST_F(UCBSelection, OnlyRuleTerminalRepetitionsAreProven) {
         ASSERT_NE(Leaf, nullptr);
         EXPECT_EQ(Leaf->isSolvedDraw(), Draw);
         EXPECT_EQ(Leaf->getPlyToTerminalSolved(), Win ? 1 : 0);
-        if (!Draw && !Win) {
+        if (Draw) {
+            // The draw remains playable but gets no more search visits.
+            EXPECT_EQ(Leaf->getVisitsAndVirtualLoss(), 1U);
+            EXPECT_EQ(Root->mostPromisingEdge(), &Root->getEdge()[0]);
+            Worker.updateRoot(State, Config, Root);
+            auto* Next = Worker.select(Root);
+            ASSERT_NE(Next, nullptr);
+            EXPECT_NE(Next, &Root->getEdge()[0]);
+        } else if (!Win) {
             Worker.doTask();
             EXPECT_EQ(Leaf->getVisitsAndVirtualLoss(), 2U);
             EXPECT_DOUBLE_EQ(Leaf->getDrawRateAccumulated(),
@@ -817,6 +826,32 @@ TEST_F(WorkerMateSearch, QuietRootDoesNotOccupySolverThread) {
     ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Root));
 }
 
+TEST_F(WorkerMateSearch, FirstRepetitionIsExpandedWhenPromotedToRoot) {
+    auto State =
+        io::sfen::StateBuilder::newState("startpos moves 5i6h 5a6b 6h5i 6b5a");
+    const auto Last = State.getLastMove();
+    State.undoMove();
+    auto* Root = Tree.updateRoot(State, false);
+    ASSERT_EQ(Root->expand({&Last, 1}, &Allocator), 1);
+    Root->getEdge()[0].setProbability(1.0f);
+    Root->updateAncestors<false>(0.5f, 0.0f);
+    Solver.updateRoot(State, Config, Root);
+    Solver.doTask();
+    const auto* Draw = Root->getEdge()[0].getTarget();
+    ASSERT_NE(Draw, nullptr);
+    ASSERT_TRUE(Draw->isSolvedDraw());
+    EXPECT_EQ(Draw->getNumChildren(), 0U);
+
+    State.doMove(Last);
+    Root = Tree.updateRoot(State, true);
+    ASSERT_FALSE(Root->isSolved());
+    EXPECT_EQ(Root->getVisitsAndVirtualLoss(), 0U);
+    Solver.updateRoot(State, Config, Root);
+    Solver.doTask();
+    ASSERT_NO_FATAL_FAILURE(feedQueuedNode(Root));
+    EXPECT_NE(Solver.select(Root), nullptr);
+}
+
 TEST_F(WorkerMateSearch, PendingRootAllowsSearchOfAnotherNode) {
     // After a king move, White can give check with a rook but cannot mate.
     const auto State =
@@ -942,6 +977,9 @@ TEST_F(UCBSelection, SynchronousDescentsMatchFullPUCTWithoutVirtualLoss) {
             for (uint16_t I = 0; I < N->getNumChildren(); ++I) {
                 auto* E = &N->getEdge()[I];
                 const auto* Child = E->getTarget();
+                if (Child && Child->isSolvedDraw()) {
+                    continue;
+                }
                 const double Count =
                     Child ? (double)Child->getVisitsAndVirtualLoss() : 0.0;
                 double Q = 0.0;
