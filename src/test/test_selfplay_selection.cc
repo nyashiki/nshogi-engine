@@ -265,7 +265,7 @@ TEST_F(SelfplaySelection, CachedLogitsStayWithTheirLegalMoves) {
     const auto& State = *Frame->getState();
     const auto MoveIndex = [&](const char* Name) {
         const auto Move = io::sfen::sfenToMove32(State.getPosition(), Name);
-        return ml::getMoveIndex<global_config::ChannelsFirst>(
+        return ml::getMoveIndex<global_config::ChannelsFirstOutput>(
             State.getSideToMove(), Move);
     };
     std::vector<float> Policy(ml::MoveIndexMax, 0.0f);

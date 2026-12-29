@@ -63,7 +63,9 @@ using SimpleFeatures = ml::FeatureStackComptime<
 
     ml::FeatureType::FT_Black, ml::FeatureType::FT_White,
     ml::FeatureType::FT_Progress, ml::FeatureType::FT_ProgressUnit,
-    ml::FeatureType::FT_MyDrawValue, ml::FeatureType::FT_OpDrawValue>;
+    ml::FeatureType::FT_MyDrawValue, ml::FeatureType::FT_OpDrawValue,
+    ml::FeatureType::FT_MyDeclarationRemaining,
+    ml::FeatureType::FT_OpDeclarationRemaining>;
 
 using CustomFeaturesV1 = ml::FeatureStackComptime<
     ml::FeatureType::FT_MyPawn, ml::FeatureType::FT_MyLance,
